@@ -400,6 +400,15 @@ async function runArrivalOrder(
   }).catch((e) => ({ ok: false as const, code: "order_threw",
                      error: e instanceof Error ? e.message : "failed", status: 500 }));
 
+  /* Sent, and settled from the chain shortly. Not a failure, and not to be
+     reported as one: the cash is on its way to being shares. */
+  if (!result.ok && result.code === "order_processing" && "orderId" in result && result.orderId) {
+    await sql`update capx.deposits
+                 set on_arrival_status = 'done', on_arrival_order_id = ${result.orderId}::uuid
+               where id = ${depositId}::uuid`;
+    return { status: "done", order_id: result.orderId };
+  }
+
   if (!result.ok) {
     await sql`update capx.deposits
                  set on_arrival_status = 'failed', on_arrival_error = ${result.error.slice(0, 400)}

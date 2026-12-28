@@ -208,7 +208,9 @@ export async function runDue(now = new Date()): Promise<{ ran: number; bought: n
           m.placeUsOrder(user, { symbol: b.symbol, side: "buy", amount: b.amountTzs, currency: "TZS" }))
       : await placeSecurityOrder(user, { security: b.symbol, side: "buy", amount: b.amountTzs });
 
-    if (result.ok) {
+    /* A buy still confirming has been placed; telling them it did not run
+       would invite a second one. */
+    if (result.ok || result.code === "order_processing") {
       bought++;
       await sql`update capx.recurring_buys
                    set next_run = ${next}, last_run_at = now(), last_error = null,

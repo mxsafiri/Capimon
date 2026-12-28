@@ -81,9 +81,9 @@ export const POST = partnerRoute(
     const result = await placeOrderFor(customer, { security, side, amount, currency });
 
     if (!result.ok) {
-      const { status, ok, ...rest } = result;
+      const { status, ok, orderId, ...rest } = result;
       void ok;
-      return send({ ok: false, ...rest }, status);
+      return send({ ok: false, ...rest, ...(orderId ? { order_id: orderId } : {}) }, status);
     }
 
     const { emit } = await import("@/lib/partners");
