@@ -545,6 +545,18 @@ export async function withdrawSharesToWallet(input: {
   if (!parsed.ok) return refuseShares("bad_quantity", parsed.error);
   const qty = parsed.qty;
 
+  /*
+   * A split the ledger has not been told about yet, settled first.
+   *
+   * Until it is, the claim counts old shares and `toRawBalance` below counts
+   * new ones, so an 8-for-1 holder emptying their account would be sent an
+   * eighth of it. Before the balance is read, because settling changes it.
+   */
+  const { corporateActionRefusal } = await import("./corporateActions");
+  const unsettled = await corporateActionRefusal(asset.symbol)
+    .catch(() => `${asset.ticker} could not be checked just now. Please try again shortly.`);
+  if (unsettled) return refuseShares("security_unavailable", `${unsettled} Nothing was sent.`, 503);
+
   const held = await balanceOf(input.userId, asset.symbol).catch(() => null);
   if (held === null) {
     return refuseShares("balance_unreadable",

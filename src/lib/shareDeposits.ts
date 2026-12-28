@@ -190,12 +190,7 @@ export async function creditShareTransfer(input: {
   /* Token units to shares, by the token's own arithmetic, as the withdrawal does. */
   let qty: number;
   try {
-    const [decimals, scaled] = await Promise.all([
-      publicClient.readContract({ address: t.asset.token, abi: b20Abi, functionName: "decimals" }),
-      publicClient.readContract({ address: t.asset.token, abi: b20Abi,
-        functionName: "toScaledBalance", args: [t.raw] }),
-    ]);
-    qty = Number(formatUnits(scaled as bigint, Number(decimals)));
+    qty = await sharesFor(t);
   } catch {
     return refuse("chain_unreadable", "The share token could not be read just now. Try again shortly.", 503);
   }
@@ -226,24 +221,60 @@ export async function creditShareTransfer(input: {
       txHash, from: t.from, state: "pending", waitingFor: finality.waitingFor };
   }
 
-  await settleOne(row!.id);
-  return { ok: true, depositId: row!.id, security: t.asset.symbol, ticker: t.asset.ticker, qty,
-    txHash, from: t.from, state: "credited" };
+  const done = await settleOne(row!.id, t);
+  if (done.waiting) {
+    return { ok: true, depositId: row!.id, security: t.asset.symbol, ticker: t.asset.ticker, qty,
+      txHash, from: t.from, state: "pending", waitingFor: done.waiting };
+  }
+  return { ok: true, depositId: row!.id, security: t.asset.symbol, ticker: t.asset.ticker,
+    qty: done.qty ?? qty, txHash, from: t.from, state: "credited" };
+}
+
+/** What a transfer is worth in shares right now, by the token's own arithmetic. */
+async function sharesFor(t: { asset: AssetMeta; raw: bigint }): Promise<number> {
+  const [decimals, scaled] = await Promise.all([
+    publicClient.readContract({ address: t.asset.token, abi: b20Abi, functionName: "decimals" }),
+    publicClient.readContract({ address: t.asset.token, abi: b20Abi,
+      functionName: "toScaledBalance", args: [t.raw] }),
+  ]);
+  return Number(formatUnits(scaled as bigint, Number(decimals)));
 }
 
 /**
  * Credits one recorded deposit. Idempotent twice over: the status flip only
  * happens once, and the ledger ref is unique besides.
+ *
+ * The shares are counted again here, not taken from the row. A deposit can
+ * wait for finality while a split lands, and the count made when it was first
+ * seen is then in old shares. Any outstanding split is credited to existing
+ * holders first: credit this deposit in new shares before that, and the split
+ * would be applied to it a second time.
+ *
+ * `waiting` means it could not be counted safely yet. The row stays pending
+ * and the deposit cron tries again.
  */
-async function settleOne(id: string): Promise<boolean> {
+async function settleOne(
+  id: string, t: { asset: AssetMeta; raw: bigint },
+): Promise<{ settled: boolean; qty?: number; waiting?: string }> {
   const sql = db();
+  let qty: number;
+  try {
+    const { corporateActionRefusal } = await import("./corporateActions");
+    const unsettled = await corporateActionRefusal(t.asset.symbol);
+    if (unsettled) return { settled: false, waiting: `a price, split or dividend update on ${t.asset.ticker}` };
+    qty = await sharesFor(t);
+  } catch {
+    return { settled: false, waiting: "the share token to answer" };
+  }
+  if (!(qty > 0)) return { settled: false, waiting: "the share token to answer" };
+
   const [d] = await sql<{ id: string; user_id: string; security: string; qty: string;
                           tx_hash: string; from_address: string; partner_id: string | null }[]>`
-    update capx.share_deposits set status = 'settled', settled_at = now()
+    update capx.share_deposits set status = 'settled', settled_at = now(), qty = ${qty}
      where id = ${id}::uuid and status = 'pending'
      returning id::text, user_id::text, security, qty::text, tx_hash, from_address,
                partner_id::text`;
-  if (!d) return false;
+  if (!d) return { settled: false };
 
   await record([{
     userId: d.user_id, kind: "deposit", asset: d.security, amount: d.qty,
@@ -269,7 +300,7 @@ async function settleOne(id: string): Promise<boolean> {
       qty: Number(d.qty), tx_hash: d.tx_hash,
     }).catch(() => {});
   }
-  return true;
+  return { settled: true, qty };
 }
 
 /**
@@ -282,6 +313,8 @@ async function settleOne(id: string): Promise<boolean> {
 export async function settleShareDeposits(): Promise<{ checked: number; settled: number; failed: number }> {
   await migrate();
   const sql = db();
+  const treasury = treasuryAddress();
+  if (!treasury) return { checked: 0, settled: 0, failed: 0 };
   const pending = await sql<{ id: string; tx_hash: string }[]>`
     select id::text, tx_hash from capx.share_deposits
      where status = 'pending' order by created_at limit 50`;
@@ -308,7 +341,11 @@ export async function settleShareDeposits(): Promise<{ checked: number; settled:
         continue;
       }
       const finality = await finalityOf(receipt.blockNumber);
-      if (finality.safe && (await settleOne(p.id))) settled++;
+      if (!finality.safe) continue;
+      /* Read from the receipt again: the row holds shares, and what has to be
+         counted is the token units that arrived. */
+      const [t] = depositTransfers({ logs: receipt.logs, treasury, signer: receipt.from.toLowerCase() });
+      if (t && (await settleOne(p.id, t)).settled) settled++;
     } catch { /* left pending for the next pass */ }
   }
   return { checked: pending.length, settled, failed };
