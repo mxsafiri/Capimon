@@ -193,6 +193,11 @@ export async function placeUsOrder(
       return { ok: false as const, code: "bad_request", error: "Amount must be greater than zero." };
     }
 
+    /* Before the balance is read, because settling a split changes it. */
+    const { corporateActionRefusal } = await import("./corporateActions");
+    const unsettled = await corporateActionRefusal(asset.symbol);
+    if (unsettled) return { ok: false as const, code: "security_unavailable", error: unsettled };
+
     // Never let an order exceed what the ledger says the user holds.
     if (side === "buy") {
       if (currency === "TZS") {

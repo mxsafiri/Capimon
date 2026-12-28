@@ -160,7 +160,8 @@ export const GET = partnerRoute("GET /v1/markets/:symbol", {}, async ({ req }) =
       price_feed: asset.feed,
       /* B20 tokens carry a multiplier: one token is not permanently one
          share, and a dividend or split moves it. Always apply the current
-         value when converting tokens to shares. */
+         value when converting tokens to shares, and never to `price`,
+         which is already per share. */
       multiplier: m?.multiplier ?? null,
       onchain_supply: m?.supply ?? 0,
       /* Supply is issuance, not tradability. A token nobody has minted

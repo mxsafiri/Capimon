@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { parseUnits, isAddress } from "viem";
 import { BY_SYMBOL, USDC_BASE } from "@/lib/assets";
 import { getMarkets } from "@/lib/markets";
+import { sharesToRaw } from "@/lib/sharePricing";
 import { getRoute, buildRoute } from "@/lib/aggregator";
 import { quote as aeroQuote, buildSwap as buildAeroSwap } from "@/lib/aerodrome";
 import { feeParams } from "@/lib/fees";
@@ -36,7 +37,12 @@ export async function POST(req: Request) {
 
     const tokenIn = side === "buy" ? USDC_BASE : asset.token;
     const tokenOut = side === "buy" ? asset.token : USDC_BASE;
-    const amountInRaw = parseUnits(amount.toString(), inDecimals);
+    /* `amount` is shares on a sell, the unit every balance and price here uses.
+       The pool trades tokens, and one token can stand for several shares. */
+    const amountInRaw = side === "buy"
+      ? parseUnits(amount.toFixed(inDecimals), inDecimals)
+      : sharesToRaw(amount, market.multiplier, inDecimals);
+    const outScale = side === "buy" ? market.multiplier : 1;
     const oracleOut = side === "buy" ? amount / market.price : amount * market.price;
 
     let route: Awaited<ReturnType<typeof getRoute>> = null;
@@ -51,7 +57,7 @@ export async function POST(req: Request) {
       const direct = await aeroQuote(tokenIn, tokenOut, amountInRaw).catch(() => null);
       if (!direct) return NextResponse.json({ ok: false, error: "no route available" }, { status: 409 });
 
-      const out = Number(direct.amountOut) / 10 ** outDecimals;
+      const out = Number(direct.amountOut) / 10 ** outDecimals * outScale;
       const impact = oracleOut > 0 ? ((out - oracleOut) / oracleOut) * 100 : 0;
       if (Math.abs(impact) >= UNUSABLE_IMPACT) {
         return NextResponse.json(
@@ -73,7 +79,7 @@ export async function POST(req: Request) {
     }
 
     // Re-check against the mark: the route may have moved since the quote.
-    const out = Number(BigInt(route.routeSummary.amountOut)) / 10 ** outDecimals;
+    const out = Number(BigInt(route.routeSummary.amountOut)) / 10 ** outDecimals * outScale;
     const impact = oracleOut > 0 ? ((out - oracleOut) / oracleOut) * 100 : 0;
     if (Math.abs(impact) >= UNUSABLE_IMPACT) {
       return NextResponse.json(

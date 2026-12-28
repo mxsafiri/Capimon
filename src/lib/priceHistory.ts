@@ -1,5 +1,6 @@
 import "server-only";
 import { db, dbConfigured, migrate } from "./db";
+import { sharePrice } from "./sharePricing";
 
 /**
  * A security's price over time, on either board.
@@ -7,10 +8,10 @@ import { db, dbConfigured, migrate } from "./db";
  * The two come from genuinely different places and that is worth knowing
  * rather than hiding. A Dar es Salaam series is what the exchange printed at
  * each session's close, in shillings. A US series is reconstructed from the
- * Chainlink feed's own round history, in dollars, and is total-return — the
- * published price already carries the token's multiplier, so a split or a
- * dividend moves the multiplier and the price together and leaves no step in
- * the line.
+ * Chainlink feed's own round history, in dollars per share. Both the feed and
+ * the pool price a token, which can stand for several shares after a split,
+ * so the whole line is divided by today's multiplier: split- and
+ * dividend-adjusted, with no step in it.
  *
  * The DSE side has three sources behind it, in order of preference, because a
  * chart that goes blank whenever the exchange's server does reads as our
@@ -94,11 +95,17 @@ export async function priceHistory(
      */
     const { poolCandles, bucketFor, barsFor } = await import("./poolCandles");
     const bucket = bucketFor(days);
-    const market = await poolCandles(us.token, bucket, barsFor(days, bucket)).catch(() => null);
-    if (market?.length) {
+    const [market, multiplier] = await Promise.all([
+      poolCandles(us.token, bucket, barsFor(days, bucket)).catch(() => null),
+      currentMultiplier(us.token),
+    ]);
+    /* Without the multiplier the pool's prices cannot be put per share, and a
+       chart off by a whole split is worse than the oracle line below. */
+    if (market?.length && multiplier) {
+      const per = (tokenPrice: number) => sharePrice(tokenPrice, multiplier);
       return {
         symbol: us.symbol, venue: "US", currency: "USD",
-        candles: market.map((k) => ({ t: k.t, o: k.o, h: k.h, l: k.l, c: k.c, p: k.c, v: k.v })),
+        candles: market.map((k) => ({ t: k.t, o: per(k.o), h: per(k.h), l: per(k.l), c: per(k.c), p: per(k.c), v: k.v })),
         source: "market", cachedAt: null,
       };
     }
@@ -118,6 +125,21 @@ export async function priceHistory(
   const sec = await dseSecurity(sym).catch(() => null);
   if (!sec) return null;
   return dseSeries(sec.symbol, days, opts.sync !== false);
+}
+
+/** How many shares one token stands for now, or null when it cannot be read. */
+async function currentMultiplier(token: `0x${string}`): Promise<number | null> {
+  try {
+    const [{ publicClient }, { b20Abi }, { formatUnits }] = await Promise.all([
+      import("./chain"), import("./abis"), import("viem"),
+    ]);
+    const raw = await publicClient.readContract({
+      address: token, abi: b20Abi, functionName: "multiplier" });
+    const m = Number(formatUnits(raw as bigint, 18));
+    return m > 0 ? m : null;
+  } catch {
+    return null;
+  }
 }
 
 async function dseSeries(symbol: string, days: number, sync: boolean): Promise<PriceHistory> {
