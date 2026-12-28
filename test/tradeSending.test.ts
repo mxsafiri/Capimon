@@ -39,6 +39,7 @@ let sendError: ((n: number) => string | null) = () => null;
 let status: (n: number) => "success" | "reverted" = () => "success";
 let lookupsUntilSeen = 0;
 let accepted: (n: number) => boolean = () => true;
+let eth = 10n ** 18n;
 
 stub("chain.ts", {
   sendTransport: () => custom({ request: async ({ method, params }) => {
@@ -52,8 +53,12 @@ stub("chain.ts", {
   } }, { retryCount: 0 }),
   publicClient: {
     estimateGas: async () => 600_000n,
+    estimateContractGas: async () => 60_000n,
+    getBalance: async () => eth,
     estimateFeesPerGas: async () => ({ maxFeePerGas: 10n, maxPriorityFeePerGas: 1n }),
-    getTransactionCount: async () => 7 + sends.length,
+    /* "latest" is only asked about a nonce the node says is used. */
+    getTransactionCount: async ({ blockTag }: { blockTag: string }) =>
+      blockTag === "latest" ? 10_000 : 7 + sends.length,
     readContract: async () => 2n ** 255n,
     getTransactionReceipt: async ({ hash }: { hash: string }) => {
       const n = sends.indexOf(hash) + 1;
@@ -68,7 +73,7 @@ stub("aggregator.ts", {
 });
 stub("markets.ts", { getMarkets: async () => [{ symbol: "CRCLc", price: 46, multiplier: 1, decimals: 8 }] });
 
-const { executeSell } = require(lib("treasury.ts"));
+const { executeSell, treasuryWrite } = require(lib("treasury.ts"));
 const { fillFrom, tradeEntries } = require(lib("tradeSettlement.ts"));
 
 const tracker = {
@@ -79,7 +84,7 @@ const sell = () => executeSell("CRCLc", 0.539178, tracker);
 
 beforeEach(() => {
   events = []; sends = []; sendError = () => null; status = () => "success";
-  lookupsUntilSeen = 0; accepted = () => true;
+  lookupsUntilSeen = 0; accepted = () => true; eth = 10n ** 18n;
 });
 
 test("the hash is saved before the trade is sent, and is the right one", async () => {
@@ -124,6 +129,34 @@ test("a real revert is retried, and each attempt is saved", async () => {
   const r = await sell();
   assert.equal(r.txHash, sends[1]);
   assert.equal(events.filter((e) => e.startsWith("saved")).length, 2);
+});
+
+/* A payment to a customer's wallet goes the same way. */
+const pay = (t?: object) => treasuryWrite({ address: USDC, functionName: "transfer",
+  abi: [{ type: "function", name: "transfer", stateMutability: "nonpayable", outputs: [],
+    inputs: [{ name: "to", type: "address" }, { name: "amount", type: "uint256" }] }],
+  args: [ROUTER, 5_000000n], tracker: t });
+
+test("a payment that times out after being accepted is not sent again", async () => {
+  sendError = () => "The request took too long to respond.";
+  accepted = () => false;
+  assert.equal(await pay(tracker), sends[0], "the caller gets the hash to follow");
+  assert.equal(sends.length, 1);
+  assert.equal(events[0], `saved ${sends[0]}`);
+});
+
+test("a payment that already landed is not repeated on 'nonce too low'", async () => {
+  sendError = () => "nonce too low"; lookupsUntilSeen = 2;
+  assert.equal(await pay(tracker), sends[0]);
+  assert.equal(sends.length, 1, "a second send would pay the wallet twice");
+});
+
+test("nothing is sent when the hash cannot be saved, or there is no gas money", async () => {
+  await assert.rejects(pay({ ...tracker, sent: async () => { throw new Error("database is down"); } }), /database/);
+  eth = 1n;
+  await assert.rejects(pay(tracker), /insufficient funds/);
+  assert.equal(sends.length, 0);
+  assert.equal(events.length, 0);
 });
 
 const mined = { treasury: TREASURY, token: CRCL, decimals: 8, multiplier: 1, txHash: "0x1",

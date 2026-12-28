@@ -45,6 +45,7 @@ const sql = async (parts: TemplateStringsArray, ...v: unknown[]) => {
   return [];
 };
 
+(sql as unknown as { json: unknown }).json = (v: unknown) => v;
 stub("db.ts", { db: () => sql, migrate: async () => {}, dbConfigured: true });
 stub("ledger.ts", {
   record: async (e: typeof entries) => { entries.push(...e); return { written: e.length, duplicate: false }; },
@@ -54,6 +55,7 @@ stub("notify.ts", { notify: async () => {} });
 stub("pnl.ts", { positionCosts: async () => new Map() });
 stub("treasury.ts", {
   treasuryAddress: () => TREASURY,
+  receiptFor: async () => ({ status: "success" }),
   treasuryWrite: async (a: { args: [string, bigint] }) => { sent.push(a.args[1]); return HASH; },
 });
 stub("stablecoinDeposits.ts", { finalityOf: async () => ({ safe, waitingFor: safe ? null : "Ethereum" }) });
@@ -63,7 +65,6 @@ stub("chain.ts", { publicClient: {
   getTransactionReceipt: async () => ({ status: "success", from: HOLDER, blockNumber: 1n, logs: [{
     address: SNDK, data: `0x${TOKEN_UNITS.toString(16)}`,
     topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", pad(HOLDER), pad(TREASURY)] }] }),
-  waitForTransactionReceipt: async () => ({ status: "success" }),
   simulateContract: async () => ({}),
   readContract: async (a: { functionName: string; args?: [bigint] }) =>
     a.functionName === "decimals" ? 8
