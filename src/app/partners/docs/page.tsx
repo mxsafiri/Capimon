@@ -121,7 +121,7 @@ const GROUPS: { title: string; blurb: string; endpoints: Endpoint[] }[] = [
           ["currency", "TZS or USDC. US board only; ignored on the DSE."],
         ],
         returns: "The settled order with qty, price, amount, currency, venue, fee and fee_currency. The fee is what was actually taken — on the US board it is in dollars even when the order was paid for in shillings, which is why the currency is stated rather than assumed.",
-        note: "Send an Idempotency-Key. These go through the same code a CAPX customer's own order does, so every refusal applies: unverified accounts cannot buy, halted markets stay halted, and inventory that is not held is not sold." },
+        note: "Send an Idempotency-Key. These go through the same code a CAPX customer's own order does, so every refusal applies: unverified accounts cannot buy, halted markets stay halted, and inventory that is not held is not sold. A 202 with code `order_processing` means the trade was sent and is still being confirmed: do not place it again. Show it as pending and read GET /v1/orders, where its status moves from `uncertain` to `settled` or `failed`, usually within ten minutes." },
       { method: "GET", path: "/v1/orders", what: "Your customers' orders, newest first." },
     ],
   },

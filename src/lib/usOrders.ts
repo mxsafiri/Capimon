@@ -3,9 +3,9 @@ import { db, migrate } from "./db";
 import { kycRefusal, type SessionUser } from "./auth";
 import { balanceOf, record } from "./ledger";
 import { BY_SYMBOL } from "./assets";
-import { executeBuy, executeSell, treasuryConfigured } from "./treasury";
+import { executeBuy, executeSell, treasuryConfigured, type TradeTracker } from "./treasury";
 import { assertSolvent } from "./solvency";
-import { notify } from "./notify";
+import { settleFill, settleSentTrades } from "./tradeSettlement";
 
 /**
  * A custodial order in a US equity: CAPX trades from the omnibus treasury and
@@ -98,6 +98,8 @@ export async function reconcileSwaps(): Promise<{
       from capx.orders o
      where o.swap_tzs is not null
        and o.status <> 'settled'
+       /* Sent and unresolved is settleSentTrades' to finish, from the chain. */
+       and (o.status = 'failed' or o.tx_hash is null)
        and not exists (
          select 1 from capx.ledger_entries l
           where l.ref in (o.id::text || ':cash', o.id::text || ':unwind-tzs'))
@@ -193,6 +195,10 @@ export async function placeUsOrder(
       return { ok: false as const, code: "bad_request", error: "Amount must be greater than zero." };
     }
 
+    /* An earlier trade of theirs that landed unseen, credited before this one
+       is judged against their balance. */
+    await settleSentTrades(user.id).catch(() => null);
+
     /* Before the balance is read, because settling a split changes it. */
     const { corporateActionRefusal } = await import("./corporateActions");
     const unsettled = await corporateActionRefusal(asset.symbol);
@@ -228,6 +234,32 @@ export async function placeUsOrder(
               ${side === "buy" && currency === "USDC" ? amount : null}, ${side === "sell" ? amount : null})
       returning id`;
     const orderId = orders[0].id;
+
+    /*
+     * Checked again now that this order is on the books.
+     *
+     * `balanceOf` holds what unfinished orders would spend, this one included,
+     * so two sells of the same shares arriving together both see each other
+     * and cannot both go through.
+     */
+    if (side === "sell" || currency === "USDC") {
+      const spare = await balanceOf(user.id, side === "sell" ? asset.symbol : "USDC");
+      if (spare < -1e-8) {
+        const why = "Another order of yours is still being completed. Please try again in a few minutes.";
+        await sql`update capx.orders set status = 'failed', error = ${why} where id = ${orderId}`;
+        return { ok: false as const, code: "order_in_progress", orderId, error: why };
+      }
+    }
+
+    /** The last swap sent for this order, unless it is known to have done nothing. */
+    let sentTx: string | null = null;
+    const tracker: TradeTracker = {
+      sent: async (hash) => {
+        await sql`update capx.orders set tx_hash = ${hash} where id = ${orderId}`;
+        sentTx = hash;
+      },
+      reverted: (hash) => { if (sentTx === hash) sentTx = null; },
+    };
 
     // Set once the shillings have actually been converted, so a failure after
     // that point can still account for money that really moved.
@@ -351,47 +383,14 @@ export async function placeUsOrder(
           );
         }
 
-        exec = await executeBuy(asset.symbol, converted.usdc);
+        exec = await executeBuy(asset.symbol, converted.usdc, tracker);
       } else {
-        exec = side === "buy" ? await executeBuy(asset.symbol, amount)
-                              : await executeSell(asset.symbol, amount);
+        exec = side === "buy" ? await executeBuy(asset.symbol, amount, tracker)
+                              : await executeSell(asset.symbol, amount, tracker);
       }
 
-      await record(
-        side === "buy"
-          ? [
-              currency === "TZS"
-                ? { userId: user.id, kind: "buy", asset: "TZS", amount: (-tzsSpent).toString(), ref: `${orderId}:cash`,
-                    metadata: { orderId, txHash: exec.txHash, usdc: exec.usdc } }
-                : { userId: user.id, kind: "buy", asset: "USDC", amount: (-exec.usdc).toString(), ref: `${orderId}:cash`,
-                    metadata: { orderId, txHash: exec.txHash } },
-              { userId: user.id, kind: "buy", asset: asset.symbol, amount: exec.qty.toString(), ref: `${orderId}:asset`,
-                metadata: { orderId, txHash: exec.txHash, price: exec.price } },
-            ]
-          : [
-              // Price on the share leg as well as the cash leg: cost basis is
-              // read from the share entries, and joining back through the order
-              // to find a number we already had is needless indirection.
-              { userId: user.id, kind: "sell", asset: asset.symbol, amount: (-exec.qty).toString(), ref: `${orderId}:asset`,
-                metadata: { orderId, txHash: exec.txHash, price: exec.price } },
-              { userId: user.id, kind: "sell", asset: "USDC", amount: exec.usdc.toString(), ref: `${orderId}:cash`,
-                metadata: { orderId, txHash: exec.txHash, price: exec.price } },
-            ],
-      );
-
-      await sql`
-        update capx.orders set status = 'settled', tx_hash = ${exec.txHash}, price = ${exec.price},
-               qty = ${exec.qty}, usdc_amount = ${exec.usdc}, fee_usdc = ${exec.fee},
-               settled_at = now()
-         where id = ${orderId}`;
-
-      await notify({
-        userId: user.id, kind: "trade", ref: `order:${orderId}`, asset: asset.symbol,
-        title: side === "buy"
-          ? `Bought ${exec.qty.toFixed(6)} ${asset.ticker}`
-          : `Sold ${exec.qty.toFixed(6)} ${asset.ticker}`,
-        body: `${side === "buy" ? "Cost" : "Proceeds"} $${exec.usdc.toFixed(2)} at $${exec.price.toFixed(2)}.`,
-      });
+      await settleFill({ orderId, userId: user.id, side, symbol: asset.symbol,
+        tzsSpent: currency === "TZS" && side === "buy" ? tzsSpent : null }, exec);
       return { ok: true as const, orderId, ...exec };
     } catch (e) {
       const raw = e instanceof Error ? e.message : "execution failed";
@@ -408,6 +407,24 @@ export async function placeUsOrder(
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 300);
+
+      /*
+       * Sent, and not known to have reverted: the trade may well have happened.
+       *
+       * Calling that failed told a customer nothing had moved while the
+       * treasury held their proceeds. It is left open, their balance is held,
+       * and settleSentTrades finishes it from the receipt. Nothing is unwound
+       * here either, because the shillings may have become shares.
+       */
+      if (sentTx) {
+        await sql`update capx.orders set status = 'uncertain', error = ${raw.slice(0, 2000)}
+                   where id = ${orderId} and status <> 'settled'`.catch(() => {});
+        return {
+          ok: false as const, code: "order_processing", orderId,
+          error: "Your order was sent and is still being confirmed.",
+          note: "Please do not place it again. Your balance will update within a few minutes.",
+        };
+      }
       await sql`update capx.orders set status = 'failed', error = ${raw.slice(0, 2000)} where id = ${orderId}`;
 
       /*

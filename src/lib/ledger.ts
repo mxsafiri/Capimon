@@ -1,5 +1,6 @@
 import "server-only";
 import { db, migrate } from "./db";
+import { ASSETS } from "./assets";
 
 /**
  * Custodial ledger.
@@ -74,12 +75,35 @@ export async function balances(userId: string): Promise<Balance[]> {
   return rows.map((r) => ({ asset: r.asset, amount: Number(r.amount) }));
 }
 
+/**
+ * What somebody can spend: what the ledger owes them, less what an unfinished
+ * US order of theirs may already have spent.
+ *
+ * A swap is mined before the ledger hears about it, and sometimes minutes
+ * before. In that gap the shares look unsold, and could be sold again or sent
+ * to a wallet out of what the treasury holds for everybody else. Every path
+ * that spends reads its balance here, so the hold is applied here.
+ *
+ * An order that never got as far as sending is let go after five minutes.
+ */
 export async function balanceOf(userId: string, asset: string) {
   await migrate();
   const rows = await db()<{ amount: string | null }[]>`
-    select sum(amount)::text as amount
-      from capx.ledger_entries
-     where user_id = ${userId} and asset = ${asset}`;
+    select (coalesce((select sum(amount) from capx.ledger_entries
+                       where user_id = ${userId} and asset = ${asset}), 0)
+          - coalesce((select sum(case
+                        when o.side = 'sell' and o.symbol = ${asset} then o.qty
+                        when o.side = 'buy' and ${asset} = 'TZS' then o.swap_tzs
+                        when o.side = 'buy' and ${asset} = 'USDC' and o.swap_tzs is null then o.usdc_amount
+                      end)
+                        from capx.orders o
+                       where o.user_id = ${userId}
+                         and o.symbol = any(${ASSETS.map((a) => a.symbol)})
+                         and o.status in ('pending', 'uncertain')
+                         and (o.tx_hash is not null or o.created_at > now() - interval '5 minutes')
+                         and not exists (select 1 from capx.ledger_entries l
+                                          where l.ref in (o.id::text || ':asset', o.id::text || ':cash'))
+                     ), 0))::text as amount`;
   return Number(rows[0]?.amount ?? 0);
 }
 

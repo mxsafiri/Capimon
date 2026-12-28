@@ -63,6 +63,11 @@ export async function POST(req: Request) {
   const shares = await settleShareDeposits().catch(
     (e) => ({ error: e instanceof Error ? e.message : "share settle failed" }));
 
+  /* US trades that were sent and never confirmed to the request that sent them. */
+  const { settleSentTrades } = await import("@/lib/tradeSettlement");
+  const trades = await settleSentTrades().catch(
+    (e) => ({ error: e instanceof Error ? e.message : "trade settle failed" }));
+
   /*
    * And the mobile-money collections, which had the same problem for a
    * different reason.
@@ -83,7 +88,7 @@ export async function POST(req: Request) {
     .then((r) => ({ checked: r.checked, results: r.results }))
     .catch((e) => ({ error: e instanceof Error ? e.message : "collections failed" }));
 
-  return NextResponse.json({ ok: true, settled, shares, collections },
+  return NextResponse.json({ ok: true, settled, shares, trades, collections },
     { headers: { "cache-control": "no-store" } });
 }
 

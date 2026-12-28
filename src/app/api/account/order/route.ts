@@ -22,6 +22,9 @@ const STATUS: Record<string, number> = {
   insufficient_balance: 400,
   bad_request: 400,
   execution_failed: 502,
+  /* Accepted and sent, outcome not known yet. Not an error to retry on. */
+  order_processing: 202,
+  order_in_progress: 409,
   not_configured: 503,
 };
 

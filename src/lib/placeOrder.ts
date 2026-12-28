@@ -26,7 +26,7 @@ export type OrderResult =
          paid for in shillings, so the currency is stated rather than assumed
          to match the order's. */
       feeCurrency: string; feeBps: number }
-  | { ok: false; code: string; error: string; status: number };
+  | { ok: false; code: string; error: string; status: number; orderId?: string; note?: string };
 
 export async function placeOrderFor(
   user: SessionUser, input: OrderRequest,
@@ -53,7 +53,13 @@ export async function placeOrderFor(
         { symbol: security, side, amount: input.amount, currency });
 
   if (!result.ok) {
-    const r = result as { code?: string; error?: string; status?: number };
+    const r = result as { code?: string; error?: string; status?: number; orderId?: string; note?: string };
+    /* Sent and not yet confirmed. The caller needs the order to follow, and
+       must not read this as a refusal it can retry. */
+    if (r.code === "order_processing") {
+      return { ok: false, code: r.code, error: `${r.error} ${r.note ?? ""}`.trim(),
+        status: 202, orderId: r.orderId };
+    }
     return { ok: false, code: r.code ?? "order_failed",
       error: r.error ?? "The order did not go through.", status: r.status ?? 400 };
   }
