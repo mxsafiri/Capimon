@@ -5,7 +5,7 @@ import { publicClient } from "./chain";
 import { b20Abi } from "./abis";
 import { USDC_BASE } from "./assets";
 import { FEE_BPS } from "./fees";
-import { treasuryAddress, treasuryWrite } from "./treasury";
+import { receiptFor, treasuryAddress, treasuryWrite, type SendTracker } from "./treasury";
 import { dseSecurities, type DseSecurity } from "./dseSecurities";
 import { readOraclePrice } from "./oracle";
 import { backing } from "./custody";
@@ -337,6 +337,16 @@ export async function settle(input: {
     return { ok: false, error: "That payment has already been used, or the order is no longer open." };
   }
 
+  /** The payout, once sent, unless it is known to have done nothing. */
+  let payout: string | null = null;
+  const tracker: SendTracker = {
+    sent: async (h) => {
+      await sql`update capx.otc_orders set settle_tx = ${h} where id = ${order.id}::uuid`;
+      payout = h;
+    },
+    reverted: (h) => { if (payout === h) payout = null; },
+  };
+
   const fail = async (reason: string) => {
     await sql`update capx.otc_orders set status = 'failed', failure = ${reason} where id = ${order.id}::uuid`;
     /*
@@ -350,10 +360,18 @@ export async function settle(input: {
       text:
         `Order ${input.reference} (${side} ${qty} ${order.security}) was funded by ${hash} ` +
         `but could not be settled.\n\nReason: ${reason}\n\n` +
-        `The customer's funds are with CAPX and nothing has been sent to them. ` +
-        `Resolve manually and mark the order.`,
+        /* Whoever reads this may pay by hand, so it must not say nothing was
+           sent when something may have been. */
+        (payout
+          ? `A payout WAS sent and could not be confirmed: https://basescan.org/tx/${payout}\n` +
+            `Check it first. If it succeeded, the customer has been paid: mark the order settled ` +
+            `and send nothing more.`
+          : `The customer's funds are with CAPX and nothing has been sent to them. ` +
+            `Resolve manually and mark the order.`),
     }).catch(() => { /* the row still records it */ });
-    return { ok: false as const, error: "Your payment arrived but the transfer failed. The desk has been told and will settle it." };
+    return { ok: false as const, error: payout
+      ? "Your payment arrived and ours was sent, but it is not confirmed yet. The desk has been told and is checking it."
+      : "Your payment arrived but the transfer failed. The desk has been told and will settle it." };
   };
 
   const receipt = await publicClient.getTransactionReceipt({ hash: hash as `0x${string}` }).catch(() => null);
@@ -421,10 +439,11 @@ export async function settle(input: {
       }
       const raw = parseUnits(qty.toFixed(sec.decimals), sec.decimals);
       const txHash = await treasuryWrite({
-        address: sec.token, abi: b20Abi, functionName: "transfer", args: [order.address, raw],
+        address: sec.token, abi: b20Abi, functionName: "transfer", args: [order.address, raw], tracker,
       });
-      const sent = await publicClient.waitForTransactionReceipt({ hash: txHash });
-      if (sent.status !== "success") return await fail(`Share transfer ${txHash} reverted.`);
+      const sent = await receiptFor(txHash);
+      if (!sent) throw new Error("The payout was sent and is not confirmed yet.");
+      if (sent.status !== "success") { payout = null; return await fail(`Share transfer ${txHash} reverted.`); }
       await sql`
         update capx.otc_orders set status = 'settled', settle_tx = ${txHash}, settled_at = now()
          where id = ${order.id}::uuid`;
@@ -433,10 +452,11 @@ export async function settle(input: {
       await ensureTreasuryFunded(netUsdc, treasury);
       const raw = parseUnits(netUsdc.toFixed(6), 6);
       const txHash = await treasuryWrite({
-        address: USDC_BASE, abi: b20Abi, functionName: "transfer", args: [order.address, raw],
+        address: USDC_BASE, abi: b20Abi, functionName: "transfer", args: [order.address, raw], tracker,
       });
-      const sent = await publicClient.waitForTransactionReceipt({ hash: txHash });
-      if (sent.status !== "success") return await fail(`USDC payout ${txHash} reverted.`);
+      const sent = await receiptFor(txHash);
+      if (!sent) throw new Error("The payout was sent and is not confirmed yet.");
+      if (sent.status !== "success") { payout = null; return await fail(`USDC payout ${txHash} reverted.`); }
       await sql`
         update capx.otc_orders set status = 'settled', settle_tx = ${txHash}, settled_at = now()
          where id = ${order.id}::uuid`;

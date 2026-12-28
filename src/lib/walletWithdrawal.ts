@@ -6,7 +6,8 @@ import { publicClient } from "./chain";
 import { USDC_BASE, ASSETS, type AssetMeta } from "./assets";
 import { b20Abi } from "./abis";
 import { balanceOf, record } from "./ledger";
-import { signer, treasuryAddress, treasuryWrite, ensureTreasuryFunded } from "./treasury";
+import { treasuryAddress, ensureTreasuryFunded } from "./treasury";
+import { giveBack, payOut, type Payout } from "./withdrawalSettlement";
 import { canonicalSecurity } from "./transfers";
 
 /**
@@ -42,8 +43,8 @@ import { canonicalSecurity } from "./transfers";
  * a timeout waiting for a receipt is *not* permission to hand the balance
  * back — doing that pays the customer twice. The refund therefore happens
  * only on failures that provably precede broadcast, and anything after it is
- * left debited with the hash recorded for a person to settle. `payout.ts`
- * draws the same line for the same reason.
+ * left debited with its hash on the row, for `withdrawalSettlement.ts` to
+ * finish from the chain. `payout.ts` draws the same line for the same reason.
  */
 
 /** Below this the network fee and the bookkeeping cost more than it moves. */
@@ -140,7 +141,7 @@ export async function withdrawUsdcToWallet(input: {
   const debit = await record([{
     userId: input.userId, kind: "withdrawal", asset: "USDC", amount: (-usdc).toString(),
     ref,
-    metadata: { destination: dest.address, chain: "base", ...(input.via ? { via: input.via } : {}) },
+    metadata: { destination: dest.address, chain: "base", tracked: true, ...(input.via ? { via: input.via } : {}) },
   }]);
 
   /*
@@ -154,87 +155,49 @@ export async function withdrawUsdcToWallet(input: {
       + "rather than sending a second one.", 409);
   }
 
-  let broadcast = false;
+  let paid: Payout;
   try {
     /* The dollars may be earning, or sitting at nTZS; this is the one place
        that knows how to get them back onto the treasury. */
     await ensureTreasuryFunded(usdc, treasury);
 
-    const { account, wallet } = signer();
     const value = parseUnits(usdc.toFixed(6), 6);
-
     const balance = (await publicClient.readContract({
-      address: USDC_BASE, abi: b20Abi, functionName: "balanceOf", args: [account.address],
+      address: USDC_BASE, abi: b20Abi, functionName: "balanceOf", args: [treasury],
     })) as bigint;
     if (balance < value) {
       throw new Error(
         `The treasury holds ${Number(formatUnits(balance, 6)).toFixed(2)} USDC and this needs `
-        + `${usdc.toFixed(2)}. Nothing was sent.`);
+        + `${usdc.toFixed(2)}.`);
     }
-
-    const hash = await wallet.writeContract({
-      address: USDC_BASE, abi: b20Abi, functionName: "transfer", args: [dest.address, value],
-    });
-    /* From here a refund would pay twice: the transaction is public and may
-       confirm whatever happens to this process. */
-    broadcast = true;
-
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
-    if (receipt.status !== "success") {
-      /*
-       * A reverted transfer moved nothing — the chain says so, which is the
-       * one post-broadcast outcome certain enough to refund.
-       */
-      await refund(input.userId, usdc, input.key, "the transfer reverted onchain");
-      return refuse("transfer_reverted",
-        "The transfer reverted onchain and the balance has been returned.", 502);
-    }
-
-    /*
-     * The hash goes onto the withdrawal itself, not a second entry.
-     *
-     * A zero-amount row carrying the hash would have been simpler to write
-     * and would have shown the customer a "0 USDC" line in their activity
-     * next to the real one. The debit is the event; the hash is a fact about
-     * it, so it belongs in that row's metadata — which is only knowable
-     * after the send, hence the update rather than a richer insert.
-     */
-    const { db } = await import("./db");
-    await db()`
-      update capx.ledger_entries
-         set metadata = metadata || ${JSON.stringify({ txHash: hash })}::jsonb
-       where ref = ${ref}`.catch(() => null);
-
-    return {
-      ok: true, txHash: hash, amount: usdc, to: dest.address,
-      explorer: `https://basescan.org/tx/${hash}`,
-    };
+    paid = await payOut({ ref, token: USDC_BASE, to: dest.address, raw: value });
   } catch (e) {
+    /* A throw from any of that means nothing was sent. */
     const message = e instanceof Error ? e.message : "The withdrawal did not go through.";
-    if (!broadcast) {
-      await refund(input.userId, usdc, input.key, message);
-      return refuse("withdrawal_failed",
-        `${message} Nothing was sent and the balance is unchanged.`, 502);
-    }
-    /*
-     * Broadcast, then lost sight of. The money may well arrive, so the debit
-     * stands and somebody is told rather than the balance being handed back
-     * on a guess.
-     */
-    await alertStranded(input.userId, usdc, dest.address, input.key, message);
-    return refuse("withdrawal_uncertain",
-      "The transfer was broadcast but its outcome could not be confirmed. The balance stays "
-      + "debited and CAPX is checking it — do not retry, as that would send twice.", 502);
+    await giveBack(ref, message).catch(() => null);
+    return refuse("withdrawal_failed",
+      `${message} Nothing was sent and the balance is unchanged.`, 502);
   }
+
+  if (paid.state === "reverted") {
+    /* Moved nothing, and the chain says so: certain enough to refund. */
+    await giveBack(ref, "the transfer reverted onchain").catch(() => null);
+    return refuse("transfer_reverted",
+      "The transfer reverted onchain and the balance has been returned.", 502);
+  }
+  if (paid.state === "unclear") return refuse("withdrawal_uncertain", UNCERTAIN, 202);
+  return {
+    ok: true, txHash: paid.txHash, amount: usdc, to: dest.address,
+    explorer: `https://basescan.org/tx/${paid.txHash}`,
+  };
 }
 
-async function refund(userId: string, usdc: number, key: string, reason: string) {
-  await record([{
-    userId, kind: "adjustment", asset: "USDC", amount: usdc.toString(),
-    ref: `usdc-withdrawal:${key}:refund`,
-    metadata: { reason },
-  }]).catch(() => null);
-}
+/**
+ * Sent, and not seen to land yet. Answered with a 202, because a 5xx is what a
+ * partner's HTTP client retries by itself.
+ */
+const UNCERTAIN = "The transfer was sent and is still being confirmed. Do not retry, as that would "
+  + "send twice. The balance stays debited until it lands, and comes back if it does not.";
 
 /**
  * Names the asset rather than assuming dollars.
@@ -373,9 +336,10 @@ export async function withdrawNtzsToWallet(input: {
     const txHash = typeof result.txHash === "string" ? result.txHash : null;
     if (txHash) {
       const { db } = await import("./db");
-      await db()`
+      const sql = db();
+      await sql`
         update capx.ledger_entries
-           set metadata = metadata || ${JSON.stringify({ txHash })}::jsonb
+           set metadata = metadata || ${sql.json({ txHash })}
          where ref = ${ref}`.catch(() => null);
     }
 
@@ -396,7 +360,7 @@ export async function withdrawNtzsToWallet(input: {
       return { ok: false, code: "withdrawal_uncertain",
         error: "The transfer was requested but its outcome could not be confirmed. The balance "
              + "stays debited and CAPX is checking it — do not retry, as that would send twice.",
-        status: 502 };
+        status: 202 };
     }
 
     await record([{
@@ -626,6 +590,7 @@ export async function withdrawSharesToWallet(input: {
     ref,
     /* No price: this is not a sale, so replay removes the basis and books nothing. */
     metadata: { destination: dest.address, chain: "base", token: asset.token, currency: "USD",
+                tracked: true, ...(avgCost ? { returnPrice: avgCost } : {}),
                 ...(input.via ? { via: input.via } : {}) },
   }]);
   if (debit.duplicate) {
@@ -634,57 +599,35 @@ export async function withdrawSharesToWallet(input: {
       + "than sending a second one.", 409);
   }
 
-  const giveBack = (reason: string) => record([{
-    userId: input.userId, kind: "adjustment", asset: asset.symbol, amount: parsed.text,
-    ref: `${ref}:refund`,
-    /* Back at what they cost, so the refund restores the basis the debit removed. */
-    metadata: { reason, currency: "USD", ...(avgCost ? { price: avgCost } : {}) },
-  }]).catch(() => null);
-
-  let broadcast = false;
+  let paid: Payout;
   try {
-    /* Through the treasury's nonce queue, so it cannot collide with an order. */
-    const hash = await treasuryWrite({
-      address: asset.token, abi: b20Abi, functionName: "transfer", args: [dest.address, raw],
-    });
-    broadcast = true;
-
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
-    if (receipt.status !== "success") {
-      await giveBack("the share transfer reverted onchain");
-      return refuseShares("transfer_reverted",
-        "The transfer reverted onchain and the shares have been returned to the account.", 502);
-    }
-
-    const { db } = await import("./db");
-    await db()`
-      update capx.ledger_entries
-         set metadata = metadata || ${JSON.stringify({ txHash: hash })}::jsonb
-       where ref = ${ref}`.catch(() => null);
-
-    const { notify } = await import("./notify");
-    const pretty = qty.toLocaleString(undefined, { maximumFractionDigits: 8 });
-    await notify({
-      userId: input.userId, kind: "withdrawal", ref, asset: asset.symbol,
-      title: `Sent ${pretty} ${asset.ticker} to your wallet`,
-      body: `To ${dest.address.slice(0, 6)}…${dest.address.slice(-4)} on Base.`,
-      url: "/activity",
-    }).catch(() => {});
-
-    return {
-      ok: true, txHash: hash, security: asset.symbol, ticker: asset.ticker, qty,
-      to: dest.address, explorer: `https://basescan.org/tx/${hash}`,
-    };
+    paid = await payOut({ ref, token: asset.token, to: dest.address, raw });
   } catch (e) {
+    /* A throw means nothing was sent. */
     const message = e instanceof Error ? e.message : "The withdrawal did not go through.";
-    if (!broadcast) {
-      await giveBack(message);
-      return refuseShares("withdrawal_failed",
-        `${message} Nothing was sent and the shares are still in the account.`, 502);
-    }
-    await alertStranded(input.userId, qty, dest.address, input.key, message, asset.symbol);
-    return refuseShares("withdrawal_uncertain",
-      "The transfer was broadcast but its outcome could not be confirmed. The shares stay "
-      + "debited and CAPX is checking it — do not retry, as that would send twice.", 502);
+    await giveBack(ref, message).catch(() => null);
+    return refuseShares("withdrawal_failed",
+      `${message} Nothing was sent and the shares are still in the account.`, 502);
   }
+
+  if (paid.state === "reverted") {
+    await giveBack(ref, "the share transfer reverted onchain").catch(() => null);
+    return refuseShares("transfer_reverted",
+      "The transfer reverted onchain and the shares have been returned to the account.", 502);
+  }
+  if (paid.state === "unclear") return refuseShares("withdrawal_uncertain", UNCERTAIN, 202);
+
+  const { notify } = await import("./notify");
+  const pretty = qty.toLocaleString(undefined, { maximumFractionDigits: 8 });
+  await notify({
+    userId: input.userId, kind: "withdrawal", ref, asset: asset.symbol,
+    title: `Sent ${pretty} ${asset.ticker} to your wallet`,
+    body: `To ${dest.address.slice(0, 6)}…${dest.address.slice(-4)} on Base.`,
+    url: "/activity",
+  }).catch(() => {});
+
+  return {
+    ok: true, txHash: paid.txHash, security: asset.symbol, ticker: asset.ticker, qty,
+    to: dest.address, explorer: `https://basescan.org/tx/${paid.txHash}`,
+  };
 }

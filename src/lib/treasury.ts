@@ -1,5 +1,5 @@
 import "server-only";
-import { concat, createWalletClient, formatUnits, keccak256, parseUnits, maxUint256 } from "viem";
+import { concat, createWalletClient, encodeFunctionData, formatUnits, keccak256, parseUnits, maxUint256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { publicClient, sendTransport } from "./chain";
@@ -46,7 +46,7 @@ async function swapWithRetry(
   quote: () => Promise<Awaited<ReturnType<typeof getRoute>>>,
   sender: `0x${string}`,
   baseSlippage: number,
-  tracker?: TradeTracker,
+  tracker?: SendTracker,
 ) {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -115,14 +115,15 @@ async function signedSend<T>(send: (nonce: number) => Promise<T>): Promise<T> {
 }
 
 /**
- * Told about a swap as it happens, so the order row always knows the hash.
+ * Told about a send as it happens, so the row it belongs to always knows the hash.
  *
  * `sent` runs after signing and before broadcasting, and must finish first: a
- * trade nobody wrote down is one nobody can settle. `reverted` says the last
+ * transaction nobody wrote down is one nobody can settle. If it throws, nothing
+ * is sent. `reverted` says the last
  * hash is known to have done nothing.
  */
-export type TradeTracker = {
-  sent: (hash: `0x${string}`) => Promise<void>;
+export type SendTracker = {
+  sent: (hash: `0x${string}`, nonce: number) => Promise<void>;
   reverted: (hash: `0x${string}`) => void;
 };
 
@@ -146,62 +147,119 @@ export async function receiptFor(hash: `0x${string}`, timeoutMs = 60_000, everyM
   for (;;) {
     const receipt = await publicClient.getTransactionReceipt({ hash }).catch(() => null);
     if (receipt) return receipt;
-    if (Date.now() >= until) return null;
+    if (Date.now() >= until) {
+      /* If it was dropped, our own count is now one ahead of the chain's, and
+         every later send would wait behind the gap. */
+      if (timeoutMs) lastNonce = -1;
+      return null;
+    }
     await new Promise((r) => setTimeout(r, everyMs));
   }
 }
 
 /** Refusals that mean the node did not take this transaction. */
 const notAccepted = (e: unknown) =>
-  /nonce too low|nonce is too low|underpriced|insufficient funds|intrinsic gas|fee cap/i.test(
-    e instanceof Error ? e.message : String(e));
+  /underpriced|insufficient funds|intrinsic gas|fee cap/i.test(e instanceof Error ? e.message : String(e));
+
+const nonceTooLow = (e: unknown) =>
+  /nonce too low|nonce is too low/i.test(e instanceof Error ? e.message : String(e));
+
+/**
+ * Whether a transaction the node called "nonce too low" is really dead.
+ *
+ * That answer has two meanings: another transaction used the number, or this
+ * one already did. Only the first makes it safe to send again. So the account
+ * must be seen past the nonce while the receipt is still missing, three times
+ * running, because one node can be ahead of another. Anything less counts as
+ * possibly sent.
+ */
+async function overtaken(hash: `0x${string}`, nonce: number, address: `0x${string}`) {
+  let agreed = 0;
+  for (let i = 0; i < 10; i++) {
+    /* The count first: a node that has seen past the nonce has the receipt. */
+    const used = await publicClient.getTransactionCount({ address, blockTag: "latest" }).catch(() => 0);
+    if (await receiptFor(hash, 0)) return false;
+    agreed = used > nonce ? agreed + 1 : 0;
+    if (agreed >= 3) return true;
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+  return false;
+}
+
+/**
+ * Signs one transaction, then sends it. The only way anything leaves this key.
+ *
+ * Signed first, so the hash exists before the transaction does. A send that
+ * times out may still have been accepted. Without the hash, all that can be
+ * done is send again, and with a fresh nonce that is a second sale, or a second
+ * payment to the same wallet. With it, an unclear answer is waited on instead.
+ *
+ * With a tracker, an unclear answer returns the hash, which the caller has
+ * already saved and must resolve. Without one, it throws unless the transaction
+ * is seen on chain, because that caller has nowhere to keep a maybe.
+ */
+async function broadcast(
+  tx: { to: `0x${string}`; data: `0x${string}`; value?: bigint },
+  /* Estimated by the caller, whose estimate knows how to read a refusal, and
+     given room here. See withGasMargin for why the bare estimate is not enough. */
+  estimate: bigint,
+  tracker?: SendTracker,
+): Promise<`0x${string}`> {
+  const { wallet, account } = signer();
+  const gas = withGasMargin(estimate);
+  const fees = await publicClient.estimateFeesPerGas();
+  const value = tx.value ?? 0n;
+
+  /* Asked before signing, so an empty gas tank is a plain refusal rather than
+     a transaction whose fate has to be worked out afterwards. */
+  const eth = await publicClient.getBalance({ address: account.address });
+  if (eth < value + gas * fees.maxFeePerGas) {
+    throw new Error("The treasury has insufficient funds for gas on Base. It needs an ETH top-up.");
+  }
+
+  return signedSend(async (nonce) => {
+    const raw = await account.signTransaction({
+      to: tx.to, data: tx.data, value, gas, nonce, chainId: base.id, type: "eip1559",
+      maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+    });
+    const hash = keccak256(raw);
+    await tracker?.sent(hash, nonce);
+    try {
+      await wallet.sendRawTransaction({ serializedTransaction: raw });
+    } catch (e) {
+      const dead = nonceTooLow(e) ? await overtaken(hash, nonce, account.address)
+        : notAccepted(e) ? !(await receiptFor(hash, 6_000))
+        : false;
+      if (dead) {
+        tracker?.reverted(hash);
+        throw e;
+      }
+      if (!tracker && !(await receiptFor(hash, 10_000))) throw e;
+    }
+    return hash;
+  });
+}
+
+/** Added by hand, because transactions are signed by hand. */
+const attributed = (data: `0x${string}`) => BUILDER_SUFFIX ? concat([data, BUILDER_SUFFIX]) : data;
+
+/** A swap must never be sent twice, so it is tracked even when nobody asks. */
+const untracked: SendTracker = { sent: async () => {}, reverted: () => {} };
 
 /** Builds and sends one swap, waiting for it to mine. */
 async function sendSwap(
   route: Awaited<ReturnType<typeof getRoute>>,
   sender: `0x${string}`,
   slippageBps: number,
-  tracker?: TradeTracker,
+  tracker: SendTracker = untracked,
 ) {
-  const { wallet, account } = signer();
   const built = await buildRoute(route!, sender, slippageBps);
   const tx = {
     to: built.routerAddress,
-    /* Signed by hand below, so the attribution is added by hand too. */
-    data: BUILDER_SUFFIX ? concat([built.data, BUILDER_SUFFIX]) : built.data,
+    data: attributed(built.data),
     value: BigInt(built.transactionValue || 0),
   };
-  /* Estimated here rather than left to the wallet, which sends the bare
-     estimate as the limit. See withGasMargin for why that is not enough. */
-  const gas = withGasMargin(await publicClient.estimateGas({ account: sender, ...tx }));
-  const fees = await publicClient.estimateFeesPerGas();
-
-  /*
-   * Signed first, then sent, so the hash exists before the transaction does.
-   *
-   * A send that times out may still have been accepted. Without the hash, all
-   * that can be done is send again, and with a fresh nonce that is a second
-   * sale of the same shares. With it, an unclear answer is simply waited on.
-   */
-  const txHash = await signedSend(async (nonce) => {
-    const raw = await account.signTransaction({
-      ...tx, gas, nonce, chainId: base.id, type: "eip1559",
-      maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
-    });
-    const hash = keccak256(raw);
-    await tracker?.sent(hash);
-    try {
-      await wallet.sendRawTransaction({ serializedTransaction: raw });
-    } catch (e) {
-      /* "Nonce too low" is also what a node says when this very transaction
-         has already been mined, so look before believing it. */
-      if (notAccepted(e) && !(await receiptFor(hash, 6_000))) {
-        tracker?.reverted(hash);
-        throw e;
-      }
-    }
-    return hash;
-  });
+  const txHash = await broadcast(tx, await publicClient.estimateGas({ account: sender, ...tx }), tracker);
 
   const receipt = await receiptFor(txHash);
   if (!receipt) throw new UnconfirmedTrade(txHash);
@@ -214,7 +272,7 @@ async function sendSwap(
    * and let the stale-quote retry treat it as the race it is.
    */
   if (receipt.status !== "success") {
-    tracker?.reverted(txHash);
+    tracker.reverted(txHash);
     throw new Error(
       `Swap ${txHash} reverted on-chain — usually the pool moving between pricing and mining.`,
     );
@@ -337,18 +395,15 @@ export async function treasuryWrite(args: {
   abi: readonly unknown[];
   functionName: string;
   args: readonly unknown[];
+  /** For a payment that must not be made twice. See `broadcast`. */
+  tracker?: SendTracker;
 }): Promise<`0x${string}`> {
-  const { wallet } = signer();
-  return signedSend((nonce) =>
-    wallet.writeContract({
-      address: args.address,
-      // viem's generics want a literal ABI; this one is chosen by the caller.
-      abi: args.abi as never,
-      functionName: args.functionName as never,
-      args: args.args as never,
-      nonce,
-    }),
-  ) as Promise<`0x${string}`>;
+  const { account } = signer();
+  const call = { address: args.address, abi: args.abi as never,
+    functionName: args.functionName as never, args: args.args as never };
+  /* Through the contract estimator, which can name a refusal the raw one cannot. */
+  const estimate = await publicClient.estimateContractGas({ account, ...call } as never);
+  return broadcast({ to: args.address, data: attributed(encodeFunctionData(call as never)) }, estimate, args.tracker);
 }
 
 /**
@@ -368,23 +423,18 @@ export async function treasurySend(args: {
   data: `0x${string}`;
   value?: bigint;
 }): Promise<`0x${string}`> {
-  const { account, wallet } = signer();
-  return signedSend((nonce) => wallet.sendTransaction({
-    to: args.to ?? account.address,
-    data: args.data,
-    value: args.value ?? 0n,
-    nonce,
-    /*
-     * No builder suffix on this one, deliberately.
-     *
-     * The client appends it to every transaction it signs, which is right for
-     * a swap and wrong here: when the calldata *is* the record, somebody
-     * checking it has to be able to say the payload is the whole of it, not
-     * the whole of it minus four bytes nobody warned them about. Attribution
-     * on one transaction a day is not worth that sentence in the spec.
-     */
-    dataSuffix: "0x",
-  })) as Promise<`0x${string}`>;
+  const { account } = signer();
+  /*
+   * No builder suffix on this one, deliberately.
+   *
+   * It goes on every other transaction, which is right for a swap and wrong
+   * here: when the calldata *is* the record, somebody checking it has to be
+   * able to say the payload is the whole of it, not the whole of it minus four
+   * bytes nobody warned them about. Attribution on one transaction a day is
+   * not worth that sentence in the spec.
+   */
+  const tx = { to: args.to ?? account.address, data: args.data, value: args.value ?? 0n };
+  return broadcast(tx, await publicClient.estimateGas({ account, ...tx }));
 }
 
 export function treasuryAddress(): `0x${string}` | null {
@@ -392,7 +442,7 @@ export function treasuryAddress(): `0x${string}` | null {
 }
 
 export async function ensureAllowance(token: `0x${string}`, spender: `0x${string}`, needed: bigint) {
-  const { account, wallet } = signer();
+  const { account } = signer();
   const read = async () =>
     (await publicClient.readContract({
       address: token, abi: b20Abi, functionName: "allowance", args: [account.address, spender],
@@ -401,9 +451,9 @@ export async function ensureAllowance(token: `0x${string}`, spender: `0x${string
   let allowance = await read();
   if (allowance >= needed) return null;
 
-  const hash = await signedSend((nonce) => wallet.writeContract({
-    address: token, abi: b20Abi, functionName: "approve", args: [spender, maxUint256], nonce,
-  }));
+  const hash = await treasuryWrite({
+    address: token, abi: b20Abi, functionName: "approve", args: [spender, maxUint256],
+  });
   const receipt = await receiptFor(hash);
   if (!receipt) throw new Error(`Approval ${hash} is not confirmed yet. Nothing was traded; try again in a moment.`);
   if (receipt.status !== "success") {
@@ -466,7 +516,7 @@ export const sellFee = (netUsdc: number) =>
  * quote, because the fill is what actually happened.
  */
 export async function executeBuy(
-  symbol: string, usdcAmount: number, tracker?: TradeTracker,
+  symbol: string, usdcAmount: number, tracker?: SendTracker,
 ): Promise<Execution> {
   const asset = BY_SYMBOL[symbol.toLowerCase()];
   if (!asset) throw new Error(`unknown asset ${symbol}`);
@@ -521,7 +571,7 @@ export async function executeBuy(
 
 /** Sells a user's shares back to USDC. Mirror of the buy path. */
 export async function executeSell(
-  symbol: string, qty: number, tracker?: TradeTracker,
+  symbol: string, qty: number, tracker?: SendTracker,
 ): Promise<Execution> {
   const asset = BY_SYMBOL[symbol.toLowerCase()];
   if (!asset) throw new Error(`unknown asset ${symbol}`);
@@ -721,7 +771,7 @@ export async function treasuryHoldings(opts: { prices?: boolean } = {}) {
  * payout.
  */
 export async function sendUsdcToNtzs(usdc: number, ntzsAddress: `0x${string}`) {
-  const { account, wallet } = signer();
+  const { account } = signer();
   const amount = parseUnits(usdc.toFixed(6), 6);
 
   const balance = (await publicClient.readContract({
@@ -733,10 +783,14 @@ export async function sendUsdcToNtzs(usdc: number, ntzsAddress: `0x${string}`) {
     );
   }
 
-  const hash = await wallet.writeContract({
+  const hash = await treasuryWrite({
     address: USDC_BASE, abi: b20Abi, functionName: "transfer", args: [ntzsAddress, amount],
   });
-  await publicClient.waitForTransactionReceipt({ hash });
+  /* Not seen yet is not an error here: every caller goes on to watch for the
+     dollars arriving, and refuses if they do not. */
+  if ((await receiptFor(hash))?.status === "reverted") {
+    throw new Error(`Moving USDC to nTZS reverted (${hash}). Nothing was moved.`);
+  }
   return hash;
 }
 

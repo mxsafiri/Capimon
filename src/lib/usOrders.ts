@@ -3,7 +3,7 @@ import { db, migrate } from "./db";
 import { kycRefusal, type SessionUser } from "./auth";
 import { balanceOf, record } from "./ledger";
 import { BY_SYMBOL } from "./assets";
-import { executeBuy, executeSell, treasuryConfigured, type TradeTracker } from "./treasury";
+import { executeBuy, executeSell, treasuryConfigured, type SendTracker } from "./treasury";
 import { assertSolvent } from "./solvency";
 import { settleFill, settleSentTrades } from "./tradeSettlement";
 
@@ -253,7 +253,7 @@ export async function placeUsOrder(
 
     /** The last swap sent for this order, unless it is known to have done nothing. */
     let sentTx: string | null = null;
-    const tracker: TradeTracker = {
+    const tracker: SendTracker = {
       sent: async (hash) => {
         await sql`update capx.orders set tx_hash = ${hash} where id = ${orderId}`;
         sentTx = hash;

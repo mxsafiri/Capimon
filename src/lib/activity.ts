@@ -261,7 +261,11 @@ export async function userActivity(userId: string, limit = 120): Promise<Activit
   }
 
   for (const e of ledger) {
-    const meta = (e.metadata ?? {}) as Record<string, unknown>;
+    /* Wallet withdrawals before 28 December 2026 had their hash added as a
+       string beside the details, which left a list. Read back as one record. */
+    const meta: Record<string, unknown> = Array.isArray(e.metadata)
+      ? Object.assign({}, ...e.metadata.map((m) => typeof m === "string" ? JSON.parse(m) : m))
+      : e.metadata ?? {};
     const amount = Number(e.amount);
     const refs: ActivityItem["refs"] = [];
     if (typeof meta.quoteId === "string") refs.push({ label: "Quote", value: meta.quoteId });
@@ -316,8 +320,10 @@ export async function userActivity(userId: string, limit = 120): Promise<Activit
       direction: amount >= 0 ? "in" : "out",
       label,
       // A ledger entry is written once the movement has happened, so there is
-      // nothing pending about one.
-      status: "settled",
+      // nothing pending about one. Except a wallet withdrawal, which is debited
+      // first and confirmed from the chain afterwards.
+      status: meta.tracked === true && meta.confirmed !== true
+        && !ledger.some((r) => r.ref === `${e.ref}:refund`) ? "pending" : "settled",
       at: e.created_at,
       settledAt: e.created_at,
       asset: isCash ? null : e.asset,

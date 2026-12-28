@@ -3,7 +3,9 @@ import { dbConfigured } from "@/lib/db";
 import { cronPermitted } from "@/lib/cronAuth";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+/* A cold instance spends up to half a minute preparing the schema before it does
+   anything, and this now finishes trades and withdrawals as well as deposits. */
+export const maxDuration = 300;
 
 /**
  * Credits stablecoin deposits soon after they become safe, and nothing else.
@@ -65,8 +67,14 @@ export async function POST(req: Request) {
 
   /* US trades that were sent and never confirmed to the request that sent them. */
   const { settleSentTrades } = await import("@/lib/tradeSettlement");
-  const trades = await settleSentTrades().catch(
-    (e) => ({ error: e instanceof Error ? e.message : "trade settle failed" }));
+  /* And wallet withdrawals that were sent the same way. */
+  const { settleSentWithdrawals } = await import("@/lib/withdrawalSettlement");
+  const [trades, withdrawals] = await Promise.all([
+    settleSentTrades().catch(
+      (e) => ({ error: e instanceof Error ? e.message : "trade settle failed" })),
+    settleSentWithdrawals().catch(
+      (e) => ({ error: e instanceof Error ? e.message : "withdrawal settle failed" })),
+  ]);
 
   /*
    * And the mobile-money collections, which had the same problem for a
@@ -88,7 +96,7 @@ export async function POST(req: Request) {
     .then((r) => ({ checked: r.checked, results: r.results }))
     .catch((e) => ({ error: e instanceof Error ? e.message : "collections failed" }));
 
-  return NextResponse.json({ ok: true, settled, shares, trades, collections },
+  return NextResponse.json({ ok: true, settled, shares, trades, withdrawals, collections },
     { headers: { "cache-control": "no-store" } });
 }
 

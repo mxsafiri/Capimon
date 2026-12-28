@@ -1,7 +1,9 @@
 import "server-only";
 import { formatUnits, parseUnits } from "viem";
 import { publicClient } from "./chain";
-import { treasuryAddress, signer, ensureAllowance } from "./treasury";
+import {
+  treasuryAddress, signer, ensureAllowance, receiptFor, transferred, treasuryWrite,
+} from "./treasury";
 import { USDC_BASE } from "./assets";
 import { aaveSpokeAbi } from "./abis";
 
@@ -178,7 +180,7 @@ export async function suppliedUsdc(): Promise<number> {
 /**
  * Takes dollars back out, up to what is there and what the hub can pay.
  *
- * Returns what actually arrived, read from the treasury's balance either side
+ * Returns what actually arrived, read from the transaction's own transfers
  * rather than from the amount asked for: a withdrawal capped by liquidity
  * pays less than requested, and a caller that assumed otherwise would go on
  * to spend money it does not have.
@@ -191,18 +193,14 @@ export async function withdrawFromAave(wantUsdc: number): Promise<number> {
   const take = withdrawable(wantUsdc, pos.supplied, pos.liquidity);
   if (!(take > 0)) return 0;
 
-  const { wallet, account } = signer();
-  const before = await usdcBalance(account.address);
-
-  const hash = await wallet.writeContract({
+  const { account } = signer();
+  const hash = await treasuryWrite({
     address: AAVE_SPOKE, abi: aaveSpokeAbi, functionName: "withdraw",
     args: [USDC_RESERVE, parseUnits(take.toFixed(6), 6), account.address],
-    chain: wallet.chain, account,
   });
-  await publicClient.waitForTransactionReceipt({ hash });
-
-  const after = await usdcBalance(account.address);
-  return Math.max(0, after - before);
+  const receipt = await receiptFor(hash);
+  if (receipt?.status !== "success") return 0;
+  return Number(formatUnits(transferred(receipt.logs, USDC_BASE, account.address, "in"), 6));
 }
 
 /**
@@ -224,18 +222,20 @@ export async function supplyIdleUsdc(): Promise<{ supplied: number; reason?: str
     return { supplied: 0, reason: `only ${(onChain - BUFFER_USDC).toFixed(2)} over the buffer` };
   }
 
-  const { wallet, account } = signer();
+  const { account } = signer();
   const amount = parseUnits(surplus.toFixed(6), 6);
 
   /* The spoke pulls the tokens, so it needs the allowance first. */
   await ensureAllowance(USDC_BASE, AAVE_SPOKE, amount);
 
-  const hash = await wallet.writeContract({
+  const hash = await treasuryWrite({
     address: AAVE_SPOKE, abi: aaveSpokeAbi, functionName: "supply",
     args: [USDC_RESERVE, amount, account.address],
-    chain: wallet.chain, account,
   });
-  await publicClient.waitForTransactionReceipt({ hash });
+  const receipt = await receiptFor(hash);
+  if (receipt?.status !== "success") {
+    return { supplied: 0, reason: `supply ${hash} ${receipt ? "reverted" : "is not confirmed yet"}` };
+  }
   return { supplied: surplus };
 }
 

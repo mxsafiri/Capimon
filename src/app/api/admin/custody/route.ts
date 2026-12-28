@@ -644,11 +644,10 @@ async function completeRequest(sql: Sql, role: OpsRole, body: Record<string, unk
     return NextResponse.json({ ok: false, error: `${r.security} has no token registered yet.` }, { status: 409 });
   }
 
-  const { publicClient } = await import("@/lib/chain");
+  const { receiptFor } = await import("@/lib/treasury");
   // Waited for briefly: a hash handed over the moment it is mined can be a
   // block ahead of the node this server reads from.
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash as `0x${string}`, timeout: 20_000 })
-    .catch(() => null);
+  const receipt = await receiptFor(txHash as `0x${string}`, 20_000);
   if (!receipt) return NextResponse.json({ ok: false, error: "That transaction is not on Base yet. Wait for it to confirm." }, { status: 409 });
   if (receipt.status !== "success") return NextResponse.json({ ok: false, error: "That transaction reverted." }, { status: 409 });
   /*
