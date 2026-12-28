@@ -3,13 +3,21 @@ import { formatUnits } from "viem";
 import { ASSETS, type AssetMeta } from "./assets";
 import { aggregatorAbi, b20Abi } from "./abis";
 import { publicClient } from "./chain";
+import { sharePrice } from "./sharePricing";
 
 export type Candle = { t: number; p: number; round: string };
 
 export type Market = AssetMeta & {
   /** Issuer artwork, decoded from the B20 contractURI (ERC-7572). */
   logo: string | null;
+  /**
+   * Dollars for one *share*, which is what the ledger and every order count.
+   *
+   * Not the feed's figure: the feed is total-return and prices one token,
+   * multiplier included. Zero when either could not be read.
+   */
   price: number;
+  /** The feed's own figure for one token, unconverted. */
   priceRaw: string;
   feedDecimals: number;
   updatedAt: number;
@@ -181,8 +189,12 @@ export async function getMarkets(opts: { depth?: number } = {}): Promise<Market[
     const decimals = reads[s + 3].status === "success" ? Number(reads[s + 3].result) : 8;
     const multBig = reads[s + 4].status === "success" ? (reads[s + 4].result as bigint) : 10n ** 18n;
 
-    const price = Number(formatUnits(rd[1] < 0n ? 0n : rd[1], feedDecimals));
     const multiplier = Number(formatUnits(multBig, 18));
+    /* An unread multiplier is not a multiplier of one. After a split, assuming
+       one misprices the share by the whole split, so it is unpriced instead. */
+    const price = reads[s + 4].status === "success"
+      ? sharePrice(Number(formatUnits(rd[1] < 0n ? 0n : rd[1], feedDecimals)), multiplier)
+      : 0;
     const rawSupply = Number(formatUnits(rawSupplyBig, decimals));
     const supply = rawSupply * multiplier;
 
@@ -214,7 +226,10 @@ export async function getMarkets(opts: { depth?: number } = {}): Promise<Market[
   const now = Math.floor(Date.now() / 1000);
 
   return base.map((b, i) => {
-    const h = hist[i];
+    /* Restated in today's shares, like the price. A split raises the
+       multiplier and leaves the token's price alone, so dividing the whole
+       line by the current multiplier is the usual split adjustment. */
+    const h = hist[i].map((c) => ({ ...c, p: sharePrice(c.p, b.multiplier) }));
     // Reference point for the headline move: the last print at least 24h old,
     // or the oldest print we have if the feed is younger than that.
     const cutoff = now - 86_400;

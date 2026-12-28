@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { parseUnits, formatUnits } from "viem";
 import { BY_SYMBOL, USDC_BASE } from "@/lib/assets";
 import { getMarkets } from "@/lib/markets";
+import { sharesToRaw } from "@/lib/sharePricing";
 import { getRoute, venueLabel } from "@/lib/aggregator";
 import { quote as aeroQuote } from "@/lib/aerodrome";
 import { feeParams, feeDisclosure } from "@/lib/fees";
@@ -41,7 +42,12 @@ export async function GET(req: Request) {
     const tokenOut = side === "buy" ? asset.token : USDC_BASE;
     const inDecimals = side === "buy" ? 6 : market.decimals;
     const outDecimals = side === "buy" ? market.decimals : 6;
-    const amountInRaw = parseUnits(amount.toString(), inDecimals);
+    /* `amount` is shares on a sell, the unit every balance and price here uses.
+       The pool trades tokens, and one token can stand for several shares. */
+    const amountInRaw = side === "buy"
+      ? parseUnits(amount.toFixed(inDecimals), inDecimals)
+      : sharesToRaw(amount, market.multiplier, inDecimals);
+    const outScale = side === "buy" ? market.multiplier : 1;
 
     // What the oracle says the fill should be, before venue fees and slippage.
     const oracleOut = side === "buy" ? amount / market.price : amount * market.price;
@@ -59,7 +65,7 @@ export async function GET(req: Request) {
     if (!route) {
       const direct = await aeroQuote(tokenIn, tokenOut, amountInRaw).catch(() => null);
       if (direct) {
-        const amountOut = Number(formatUnits(direct.amountOut, outDecimals));
+        const amountOut = Number(formatUnits(direct.amountOut, outDecimals)) * outScale;
         const impact = oracleOut > 0 ? ((amountOut - oracleOut) / oracleOut) * 100 : 0;
         const g = grade(impact);
         return NextResponse.json({
@@ -90,7 +96,7 @@ export async function GET(req: Request) {
       }, { headers: { "cache-control": "no-store" } });
     }
 
-    const amountOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), outDecimals));
+    const amountOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), outDecimals)) * outScale;
     const impact = oracleOut > 0 ? ((amountOut - oracleOut) / oracleOut) * 100 : 0;
     const { severity, safe, overridable } = grade(impact);
 

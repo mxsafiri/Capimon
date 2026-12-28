@@ -71,7 +71,10 @@ export function TradePanel({ asset, market }: { asset: AssetMeta; market?: Marke
   const outSymbol = side === "buy" ? asset.symbol : "USDC";
 
   const { data: balance, refetch: refetchBalance } = useReadContract({
-    address: inToken, abi: b20Abi, functionName: "balanceOf", args: [address ?? "0x0"],
+    /* Shares, not tokens, on a sell: the ticket, the price and the server all
+       count shares, and after a split one token is several of them. */
+    address: inToken, abi: b20Abi, functionName: side === "buy" ? "balanceOf" : "scaledBalanceOf",
+    args: [address ?? "0x0"],
     chainId: base.id, query: { enabled: !!address, refetchInterval: 15_000 },
   });
   const router = quoteRouter;

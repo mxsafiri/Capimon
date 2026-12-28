@@ -9,6 +9,7 @@ import { getRoute, buildRoute } from "./aggregator";
 import { feeParams, FEE_BPS, feeEnabled } from "./fees";
 import { BUILDER_SUFFIX } from "./builderCode";
 import { getMarkets } from "./markets";
+import { impactPct, sharesToRaw, withGasMargin } from "./sharePricing";
 import type { Log } from "viem";
 
 /** keccak256("Transfer(address,address,uint256)") */
@@ -115,12 +116,15 @@ async function sendSwap(
 ) {
   const { wallet } = signer();
   const built = await buildRoute(route!, sender, slippageBps);
-  const txHash = await signedSend((nonce) => wallet.sendTransaction({
+  const tx = {
     to: built.routerAddress,
     data: built.data,
     value: BigInt(built.transactionValue || 0),
-    nonce,
-  }));
+  };
+  /* Estimated here rather than left to the wallet, which sends the bare
+     estimate as the limit. See withGasMargin for why that is not enough. */
+  const gas = withGasMargin(await publicClient.estimateGas({ account: sender, ...tx }));
+  const txHash = await signedSend((nonce) => wallet.sendTransaction({ ...tx, gas, nonce }));
   const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
   /*
    * A raw sendTransaction is only gas-estimated, not simulated at mine time, so
@@ -388,9 +392,11 @@ export async function executeBuy(symbol: string, usdcAmount: number): Promise<Ex
   const route = await getRoute(USDC_BASE, asset.token, amountIn, feeParams("buy"));
   if (!route) throw new Error("no route available for this asset");
 
-  const expectedQty = usdcAmount / market.price;
-  const qtyOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), market.decimals));
-  const impact = expectedQty > 0 ? ((qtyOut - expectedQty) / expectedQty) * 100 : 0;
+  /* Shares on both sides: the route answers in tokens, the mark is per share. */
+  const qtyOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), market.decimals))
+    * market.multiplier;
+  const impact = impactPct(qtyOut, usdcAmount / market.price);
+  if (impact === null) throw new Error(`no price is available for ${asset.symbol} — refusing to trade`);
   if (Math.abs(impact) >= UNUSABLE_IMPACT) {
     throw new Error(`route is ${impact.toFixed(1)}% from the oracle mark — refusing to trade`);
   }
@@ -429,14 +435,16 @@ export async function executeSell(symbol: string, qty: number): Promise<Executio
 
   const markets = await getMarkets({ depth: 2 });
   const market = markets.find((m) => m.symbol === asset.symbol)!;
-  const amountIn = parseUnits((qty / market.multiplier).toFixed(market.decimals), market.decimals);
+  const amountIn = sharesToRaw(qty, market.multiplier, market.decimals);
+  if (amountIn <= 0n) throw new Error(`${qty} ${asset.symbol} is too small to sell`);
 
   const route = await getRoute(asset.token, USDC_BASE, amountIn, feeParams("sell"));
   if (!route) throw new Error("no route available for this asset");
 
   const expectedUsdc = qty * market.price;
   const usdcOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), 6));
-  const impact = expectedUsdc > 0 ? ((usdcOut - expectedUsdc) / expectedUsdc) * 100 : 0;
+  const impact = impactPct(usdcOut, expectedUsdc);
+  if (impact === null) throw new Error(`no price is available for ${asset.symbol} — refusing to trade`);
   if (Math.abs(impact) >= UNUSABLE_IMPACT) {
     throw new Error(`route is ${impact.toFixed(1)}% from the oracle mark — refusing to trade`);
   }

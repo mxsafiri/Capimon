@@ -182,6 +182,44 @@ export async function applyCorporateActions(): Promise<CorporateActionResult[]> 
   return out;
 }
 
+/** Whether a security's claims are counted in the shares its token now stands for. */
+export function claimsMatchChain(distributed: number | null, onchain: number): boolean {
+  /* 1.0 for a symbol never distributed, for the reason given above. */
+  return onchain > 0 && Math.abs(onchain - (distributed ?? 1)) <= EPSILON;
+}
+
+/**
+ * Settles any outstanding corporate action before an order touches the claim.
+ *
+ * Between a split landing onchain and the morning run crediting it, the ledger
+ * still counts old shares and the chain counts new ones. An order in that gap
+ * is wrong either way: a sell pays an eighth of what an 8-for-1 holder owns,
+ * and a buy is credited in new shares and then multiplied by the split again.
+ *
+ * So the distribution is run first. It is the same idempotent function the
+ * cron calls. If the two still disagree afterwards — a multiplier that fell,
+ * or one that could not be read — the order is refused.
+ */
+export async function corporateActionRefusal(symbol: string): Promise<string | null> {
+  if (!dbConfigured) return null;
+  await migrate();
+  const distributed = async () => {
+    const [row] = await db()<{ multiplier: string }[]>`
+      select multiplier::text from capx.corporate_actions where symbol = ${symbol}`;
+    return row ? Number(row.multiplier) : null;
+  };
+  const market = (await getMarkets({ depth: 1 }).catch(() => [])).find((m) => m.symbol === symbol);
+  /* An unpriced market is one whose feed or multiplier was not read. */
+  if (!market || !(market.price > 0)) {
+    return `${symbol} has no price right now. Please try again in a moment.`;
+  }
+  if (claimsMatchChain(await distributed(), market.multiplier)) return null;
+
+  await applyCorporateActions();
+  if (claimsMatchChain(await distributed(), market.multiplier)) return null;
+  return `A split or dividend on ${symbol} is still being applied. Please try again shortly.`;
+}
+
 /** What the desk has distributed, newest first. */
 export async function corporateActionLog() {
   if (!dbConfigured) return [];

@@ -33,7 +33,7 @@ async function probe(): Promise<Venue[]> {
       try {
         const route = await getRoute(USDC_BASE, a.token, amountIn);
         if (route) {
-          const out = Number(formatUnits(BigInt(route.routeSummary.amountOut), m.decimals));
+          const out = Number(formatUnits(BigInt(route.routeSummary.amountOut), m.decimals)) * m.multiplier;
           const oracleOut = m.price > 0 ? PROBE_USDC / m.price : 0;
           const spread = oracleOut > 0 ? ((out - oracleOut) / oracleOut) * 100 : null;
           return { symbol: a.symbol, tradeable: true, venues: route.venues.map(venueLabel), spread };

@@ -13,9 +13,8 @@ export const maxDuration = 60;
  * The two boards are not the same kind of data and the response says so
  * rather than flattening them. A Dar es Salaam series is in shillings, one
  * point per session the exchange printed. A US series is in dollars, built
- * from the Chainlink feed's own rounds, and is total-return: the published
- * price already carries the token's multiplier, so a split or a dividend
- * leaves no step in the line.
+ * from real trades or the Chainlink feed's own rounds, and is per share,
+ * adjusted for splits and dividends, so neither leaves a step in the line.
  *
  * `source` is worth reading rather than ignoring. "dse" is live from the
  * exchange; "saved" or "oracle" means the exchange could not be reached and
