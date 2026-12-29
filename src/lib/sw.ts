@@ -436,4 +436,9 @@ export const SW: Record<string, string> = {
   "The DSE's price history is unavailable right now. The chart returns as soon as the exchange is back.": "Historia ya bei ya DSE haipatikani sasa hivi. Chati itarudi mara soko litakaporejea.",
   "First price published by CAPX on": "Bei ya kwanza iliyochapishwa na CAPX tarehe",
   "The chart fills in day by day, and shows the full DSE history once the exchange is back.": "Chati itajaa siku baada ya siku, na itaonyesha historia kamili ya DSE soko likirejea.",
+  // Opening scene.
+  "Welcome to Capital in Motion": "Karibu Capital in Motion",
+  "Welcome to": "Karibu",
+  "At CAPX, Dar es Salaam’s listed companies and the world’s largest trade on one open market — priced live, bought in shillings.":
+    "Kwenye CAPX, kampuni zilizoorodheshwa Dar es Salaam na kampuni kubwa zaidi duniani zinauzwa kwenye soko moja lililo wazi — bei hai, unanunua kwa shilingi.",
 };

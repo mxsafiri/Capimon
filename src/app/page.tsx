@@ -1,4 +1,5 @@
 import { Hero } from "@/components/Hero";
+import { WelcomeScene } from "@/components/WelcomeScene";
 import {
   StackStrip, DseSection, ProductsSection, LiveBoard, StatsBand, BeliefSection, PillarsSection, ClosingCTA,
 } from "@/components/HomeSections";
@@ -17,6 +18,7 @@ export default function Home() {
        * they simply do not compete for a small screen's attention. A wider
        * screen shows the full page unchanged.
        */}
+      <WelcomeScene />
       <Hero />
       <StackStrip />
       <DseSection />
