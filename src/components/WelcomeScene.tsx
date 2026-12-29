@@ -128,9 +128,10 @@ export function WelcomeScene() {
           className="pointer-events-none absolute inset-x-0 bottom-6 flex justify-center text-[12px] text-white/85"
           style={{ opacity: hint }}
         >
-          <span className="flex items-center gap-2">
-            {t("Scroll to explore")}
-            <motion.span animate={reduced ? undefined : { y: [0, 5, 0] }} transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}>↓</motion.span>
+          {/* Arrow over the words, both centred on the same line down the page. */}
+          <span className="flex flex-col items-center gap-1.5">
+            <motion.span aria-hidden className="text-[15px] leading-none" animate={reduced ? undefined : { y: [0, 5, 0] }} transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}>↓</motion.span>
+            <span className="tracking-[0.02em]">{t("Scroll to explore")}</span>
           </span>
         </motion.div>
       </div>
