@@ -1,5 +1,6 @@
 "use client";
 
+import { Arrow } from "./icons/Arrow";
 import Link from "next/link";
 import {
   AnimatePresence, motion, useMotionValueEvent, useReducedMotion, useScroll,
@@ -64,7 +65,7 @@ export function ProductsReveal() {
       key: "dse",
       eyebrow: t("First market · Dar es Salaam Stock Exchange"),
       title: t("Tanzanian shares"),
-      body: t("The first African exchange on CAPX. Listed Tanzanian companies, bought in shillings and settled the same day. One token is one share, held in custody."),
+      body: t("The first African exchange on CAPX. Listed Tanzanian companies, traded 24/7 in shillings and settled the same day. One token is one share, held in custody."),
       cta: t("Buy CRDB in shillings"),
       href: "/markets/crdb",
     },
@@ -158,7 +159,7 @@ export function ProductsReveal() {
                           <p className="mt-3 max-w-sm text-[15px] leading-relaxed text-[var(--muted)]">{p.body}</p>
                           <Link href={p.href}
                             className="mt-5 inline-flex items-center gap-2 rounded-full bg-[var(--fg)] px-5 py-3 text-sm font-medium text-[var(--bg)] transition-transform hover:scale-[1.03]">
-                            {p.cta} <span>→</span>
+                            {p.cta} <Arrow />
                           </Link>
                         </motion.div>
                       )}
@@ -274,7 +275,8 @@ function DsePanel({ listing, hist, count }: { listing?: ReturnType<typeof useDse
   // Month-end closes: the year in twelve steps.
   const monthly = useMemo(() => {
     const byMonth = new Map<string, number>();
-    for (const c of hist) byMonth.set(c.round.slice(0, 7), c.p);
+    // The round's date when the series has one; market candles carry only a time.
+    for (const c of hist) byMonth.set((c.round ?? new Date(c.t * 1000).toISOString()).slice(0, 7), c.p);
     return [...byMonth.values()].slice(-12);
   }, [hist]);
   const up = (listing?.changePct ?? 0) >= 0;
@@ -317,7 +319,8 @@ function DsePanel({ listing, hist, count }: { listing?: ReturnType<typeof useDse
           <div className="mt-2 divide-y divide-[var(--border)]">
             {[
               ["T+0", t("Settlement")],
-              ["1%", t("Fee")],
+              // The listing's own fee, not a number written into the page.
+              [listing && listing.feeBps > 0 ? `${listing.feeBps / 100}%` : "—", t("Fee")],
               [t("None"), t("Minimum lot")],
               [String(count || 1), t("Listed on CAPX")],
             ].map(([v, k], i) => (

@@ -5,12 +5,43 @@ import {
   useIssuer, IssuerBar, predictToken, createTokenTx, tokenAbi, registryAbi, MINT_ROLE, BURN_ROLE,
 } from "./IssuerWallet";
 import type { Abi } from "viem";
+import { DeskNav, type DeskSection } from "./DeskNav";
+import { FimcoOverview } from "./FimcoOverview";
+
+/**
+ * The rooms of the CAPX desk.
+ *
+ * The same idea as the broker's, with the sections CAPX actually has: the
+ * price feed and the issuer wallet are theirs alone, and the customer tabs
+ * live on the operations page rather than here.
+ */
+const CAPX_SECTIONS: DeskSection[] = [
+  { id: "custody", label: "Securities", hint: "Backing, drift and headroom" },
+  { id: "filing", label: "Register & attest", hint: "List a security, file custody" },
+  { id: "attestations", label: "Attestations", hint: "Approve, refuse, tokenise" },
+  { id: "requests", label: "Requests", hint: "Mints and burns to decide" },
+  { id: "issuance", label: "Issuance", hint: "Every mint and burn" },
+  { id: "prices", label: "Price feed", hint: "Marks settlement prices against" },
+  { id: "settings", label: "Notices", hint: "Where FIMCO is emailed" },
+];
+
+/** The rooms of the broker's portal, in the order they are worked through. */
+const FIMCO_SECTIONS: DeskSection[] = [
+  { id: "overview", label: "Overview", hint: "What the arrangement earns" },
+  { id: "custody", label: "Securities", hint: "Backing, holdings and headroom" },
+  { id: "filing", label: "File a filing", hint: "List a security, attest custody" },
+  { id: "attestations", label: "Attestations", hint: "Filed, approved, refused" },
+  { id: "issuance", label: "Issuance", hint: "Every mint and burn" },
+  { id: "customers", label: "Customers", hint: "Users, orders, KYC, holdings" },
+  { id: "earnings", label: "Your account", hint: "Fees owed and paid" },
+  { id: "settings", label: "Notices", hint: "Where we email you" },
+];
 
 type Backing = {
   security: string; custodian: string | null;
   underlying: number; locked: number; issued: number;
   recorded: number; drift: number; source: "chain" | "ledger";
-  custodySource: "chain" | "filed" | "none"; custodyMismatch: string | null;
+  custodySource: "csd" | "chain" | "filed" | "none"; custodyMismatch: string | null;
   ratioPct: number | null; headroom: number;
   /** Tokens customers hold claims on, and the rest — the only part that can be burned. */
   clientHeld?: number; unallocated?: number;
@@ -18,7 +49,13 @@ type Backing = {
 };
 type Security = {
   symbol: string; name: string; token_address: string | null; decimals: number; status: string;
+  /** How the CSD identifies it. Without one it cannot be pledged. */
+  isin?: string | null;
   has_logo?: boolean; backing: Backing;
+  /** "dse" — CAPX tokenised it; "external" — someone else's token, bought and held. */
+  kind?: "dse" | "external"; issuer?: string | null; venue?: string | null; buyOnly?: boolean;
+  /** For an external listing: what the treasury holds and what customers are owed. */
+  held?: number; clientHeld?: number;
 };
 type Role = "admin" | "fimco";
 type Request_ = {
@@ -28,6 +65,22 @@ type Request_ = {
 type Contracts = { custodyRegistry: string; treasury: string | null };
 type DeskData = {
   role: Role; securities: Security[]; attestations: Attestation[]; issuance: Issuance[];
+  /** The exchange's holdings against our books. Null for a non-admin, or
+      when the CSD is not configured. */
+  csd: {
+    readable: boolean; account: string | null;
+    canInstruct: boolean; blockedBecause: string | null;
+    unreadableBecause: string | null;
+    rows: { symbol: string; total: number | null; free: number | null;
+            pledged: number | null; reserved: number | null;
+            pendingSale: number | null; pendingBuy: number | null;
+            issued: number; clientHeld: number; overIssued: number;
+            headroom: number; note: string | null }[];
+  } | null;
+  pledges: { id: string; security: string; action: "hold" | "release";
+             quantity: number; status: string; requestId: string | null;
+             upstreamAccepted: boolean | null; reason: string | null;
+             createdAt: string; confirmedAt: string | null }[];
   requests: Request_[]; contracts: Contracts;
 };
 
@@ -42,6 +95,8 @@ type Attestation = {
   id: string; security: string; custodian: string; quantity: number; locked: number;
   doc_ref: string | null; issued_at: string; expires_at: string;
   status: string; approved_by: string | null; filed_by: string | null; expired: boolean;
+  /** Whether a pledge or statement was attached, and what it is called. */
+  hasDocument?: boolean; documentName?: string | null;
 };
 type Issuance = { id: string; security: string; kind: string; quantity: number; tx_hash: string | null; created_at: string };
 
@@ -50,6 +105,9 @@ const DONE: Record<string, string> = {
   "attest": "Filed. It now waits for CAPX to approve and tokenise it.",
   "approve-attestation": "Attestation approved. Publish it on-chain to open headroom.",
   "reject-attestation": "Attestation rejected.",
+  "pledge": "Instruction sent. It is a lock once the holdings move, not before.",
+  "release-pledge": "Release sent. It is released once the holdings move, not before.",
+  "confirm-pledge": "Re-read the holdings.",
   "request-issuance": "Mint requested. It now waits for CAPX approval.",
   "approve-request": "Request approved. Mint it with the issuer wallet.",
   "reject-request": "Request rejected.",
@@ -83,13 +141,15 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
     if (!t) return;
     setBusy(true); setErr(null);
     try {
-      const r = await fetch(`/api/admin/custody?token=${encodeURIComponent(t)}`, { cache: "no-store" });
+      const r = await fetch("/api/admin/custody",
+        { headers: { authorization: `Bearer ${t}` }, cache: "no-store" });
       const j = await r.json();
       if (!j.ok) throw new Error(j.code === "unauthorised" ? "That token was not accepted." : j.error);
       setData({
         role: j.role === "fimco" ? "fimco" : "admin",
         securities: j.securities ?? [], attestations: j.attestations ?? [], issuance: j.issuance ?? [],
         requests: j.requests ?? [], contracts: j.contracts ?? { custodyRegistry: "", treasury: null },
+        csd: j.csd ?? null, pledges: j.pledges ?? [],
       });
 
       /*
@@ -98,7 +158,8 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
        * whose it is, and the desk deciding whether to mint more should be able
        * to see both on one screen.
        */
-      const h = await fetch(`/api/admin/holders?token=${encodeURIComponent(t)}`, { cache: "no-store" })
+      const h = await fetch("/api/admin/holders",
+        { headers: { authorization: `Bearer ${t}` }, cache: "no-store" })
         .then((r) => r.json())
         .catch(() => null);
       setHolders(h?.ok ? h.holders : []);
@@ -233,13 +294,31 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
     );
   }
 
+  const isFimcoPortal = portal === "fimco";
+
   return (
-    <div className="mx-auto max-w-[1200px] px-5 pb-24 pt-6 sm:px-8 sm:pt-12">
+    <div className="mx-auto max-w-[1320px] px-5 pb-24 pt-6 sm:px-8 sm:pt-12">
       <div className="eyebrow">
-        {portal === "fimco" ? "FIMCO · custody broker" : "Operations"}
-        {data.role === "admin" && portal === "fimco" && " · viewing as CAPX"}
+        {isFimcoPortal ? "FIMCO · custody broker" : "Operations"}
+        {data.role === "admin" && isFimcoPortal && " · viewing as CAPX"}
       </div>
-      <h1 className="display mt-2 text-[clamp(1.8rem,5vw,2.8rem)]">{portal === "fimco" ? "Custody portal." : "Securities desk."}</h1>
+      <h1 className="display mt-2 text-[clamp(1.8rem,5vw,2.8rem)]">{isFimcoPortal ? "Custody portal." : "Securities desk."}</h1>
+
+      {/*
+        * The broker's portal is a place with rooms; the CAPX desk stays one
+        * scroll. FIMCO open this to do one thing at a time, and CAPX open
+        * theirs to see everything at once — the same content, read
+        * differently, so the navigation differs and the sections do not.
+        */}
+      <div className="mt-6 lg:flex lg:items-start lg:gap-10">
+        <DeskNav
+          sections={isFimcoPortal ? FIMCO_SECTIONS : CAPX_SECTIONS}
+          title={isFimcoPortal ? "Custody portal" : "Securities desk"}
+          subtitle={isFimcoPortal
+            ? "Everything CAPX holds with FIMCO, and what it earns."
+            : "Custody, issuance and the price feed."} />
+        <div className="min-w-0 flex-1">
+      {isFimcoPortal && <FimcoOverview token={token} isAdmin={isAdmin} />}
       <Pipeline />
       <ExportPanel token={token} />
       {isAdmin && <IssuerBar w={w} />}
@@ -263,15 +342,31 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
       )}
 
       {/* Backing first: it is the number every other panel exists to justify. */}
-      <section className="mt-8 grid gap-4">
+      <section id="custody" className="mt-8 grid gap-4 scroll-mt-24">
         {data.securities.length === 0 && (
           <p className="rounded-3xl border hairline p-6 text-sm text-[var(--muted)]">
             No securities registered yet. Register one below to begin.
           </p>
         )}
+        {/*
+          * The exchange's holdings against our books.
+          *
+          * The question a filed attestation could never answer honestly: are
+          * the tokens outstanding covered by shares the exchange has
+          * actually locked? A document agrees with whatever it says. This
+          * compares what is issued against pledgedBalance, which the
+          * exchange maintains and nobody here can write.
+          */}
+        {isAdmin && data.csd && data.csd.rows.length > 0 && (
+          <CsdReconciliation csd={data.csd} />
+        )}
+
         {data.securities.map((s) => {
           const b = s.backing;
-          const under = b.ratioPct !== null && b.ratioPct < 100;
+          const owed = b.clientHeld ?? 0;
+          const under = s.kind === "external"
+            ? b.underlying < owed
+            : b.ratioPct !== null && b.ratioPct < 100;
           return (
             <div key={s.symbol} className={`rounded-3xl border p-5 ${
               under ? "border-[var(--color-down)]/50 bg-[var(--color-down)]/[0.05]" : "hairline"}`}>
@@ -296,8 +391,10 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
                     </button>
                   </span>
                 </div>
-                <div className={`tnum text-2xl font-medium ${under ? "text-[var(--color-down)]" : "text-[var(--color-up)]"}`}>
-                  {b.ratioPct === null ? "—" : `${b.ratioPct.toFixed(2)}%`}
+                <div className={`text-2xl font-medium ${under ? "text-[var(--color-down)]" : "text-[var(--color-up)]"}`}>
+                  {s.kind === "external"
+                    ? (b.underlying >= owed ? "Covered" : `Short ${(owed - b.underlying).toLocaleString()}`)
+                    : b.ratioPct === null ? "—" : <span className="tnum">{b.ratioPct.toFixed(2)}%</span>}
                 </div>
               </div>
               <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-2xl bg-[var(--border)] sm:grid-cols-5">
@@ -328,6 +425,27 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
                 * mint was recorded and never executed, or executed and never
                 * recorded — and both need a person, not a refresh.
                 */}
+              {/*
+                * Lock or unlock at the CSD.
+                *
+                * Beside the backing figures on purpose: this is the thing
+                * those figures are meant to be evidence of, and a desk
+                * reading "Locked 100" should be one press from asking the
+                * exchange whether that is so.
+                *
+                * Admin only, because a filing is the broker's statement
+                * while an instruction sent in CAPX's name as pledgee is
+                * CAPX's act. The button says what it does and does not
+                * overclaim: an accepted instruction is not a lock until the
+                * holdings move, and the status that comes back says which.
+                */}
+              {isAdmin && s.kind === "dse" && (
+                <PledgeControls symbol={s.symbol} isin={s.isin ?? null} busy={busy} onAct={act}
+                  blocked={data.csd && !data.csd.canInstruct ? data.csd.blockedBecause : null}
+                  csd={data.csd?.rows.find((r) => r.symbol === s.symbol) ?? null}
+                  pledges={data.pledges.filter((x) => x.security === s.symbol)} />
+              )}
+
               {b.custodyMismatch && (
                 <p className="mt-2 rounded-xl border border-[var(--color-down)]/40 bg-[var(--color-down)]/[0.06] px-3 py-2 text-[11px] text-[var(--color-down)]">
                   {b.custodyMismatch} The smaller figure is in force until they agree.
@@ -369,10 +487,14 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
                     * still a draft, and nothing on the card said that going
                     * live was the one thing left to do.
                     */}
-                  {s.status === "draft" && s.token_address && b.issued > 0 && b.fresh && (
+                  {s.status === "draft" && s.token_address && (s.kind === "external" ? (s.held ?? b.underlying) > 0 : b.issued > 0 && b.fresh) && (
                     <div className="mb-3 flex flex-wrap items-center gap-3 rounded-xl border border-[var(--color-up)]/40 bg-[var(--color-up)]/[0.06] px-3.5 py-2.5 text-[12px]">
                       <span className="flex-1">
-                        <span className="font-medium">{s.symbol} is backed and minted.</span>{" "}
+                        <span className="font-medium">
+                          {s.kind === "external"
+                            ? `${s.symbol} is in the treasury and ready.`
+                            : `${s.symbol} is backed and minted.`}
+                        </span>{" "}
                         {isAdmin
                           ? "It is still a draft, so customers cannot see or buy it yet."
                           : "CAPX takes it live for customers."}
@@ -391,10 +513,40 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
                       )}
                     </div>
                   )}
-                  <TokenSetup sec={s} isAdmin={isAdmin} w={w} sign={sign} onAct={act} busy={busy} treasury={data.contracts.treasury} />
+                  {s.kind === "external" ? (
+                    /*
+                      * Bought, not minted.
+                      *
+                      * There is no attestation to approve and nothing to mint:
+                      * CAPX buys this token at the issuer's venue and the
+                      * treasury's balance is the backing. The desk says where
+                      * to buy it and what is covered.
+                      */
+                    <div className="mb-3 rounded-xl surface p-3 text-[12px]">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                        <span>
+                          <span className="text-[var(--muted)]">Held by CAPX</span>{" "}
+                          <span className="tnum font-medium">{(s.held ?? b.underlying).toLocaleString()}</span>
+                        </span>
+                        <span>
+                          <span className="text-[var(--muted)]">Owed to customers</span>{" "}
+                          <span className="tnum font-medium">{(s.clientHeld ?? b.clientHeld ?? 0).toLocaleString()}</span>
+                        </span>
+                        {s.issuer && <span className="text-[var(--muted)]">Issued by {s.issuer}</span>}
+                        {s.buyOnly && <span className="text-[#b45309]">buying only</span>}
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-[var(--muted)]">
+                        {s.venue
+                          ? `Buy more at: ${s.venue}. The treasury's balance is the backing, so it rises when CAPX buys.`
+                          : "Backed by whatever the treasury holds; buy more at the issuer's venue."}
+                      </p>
+                    </div>
+                  ) : (
+                    <TokenSetup sec={s} isAdmin={isAdmin} w={w} sign={sign} onAct={act} busy={busy} treasury={data.contracts.treasury} />
+                  )}
                   {s.token_address && (
                     <>
-                      {isAdmin && b.headroom > 0 && (
+                      {isAdmin && s.kind !== "external" && b.headroom > 0 && (
                         <div className="mb-2 flex flex-wrap items-center gap-2">
                           <button disabled={busy || !w.isIssuer}
                             title={!w.isIssuer ? "Connect the issuer wallet above" : undefined}
@@ -412,12 +564,14 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
                           <span className="text-[11px] text-[var(--muted)]">Custody covers {b.headroom.toLocaleString()} more than exist.</span>
                         </div>
                       )}
-                      {!isAdmin && (
+                      {!isAdmin && s.kind !== "external" && (
                         <p className="mb-2 text-[11px] text-[var(--muted)]">
                           To add shares, file an updated holding below with the new total. CAPX approves and mints the difference.
                         </p>
                       )}
-                      <RequestMint security={s.symbol} headroom={b.headroom} unallocated={b.unallocated ?? 0} hasToken onAct={act} busy={busy} burnOnly />
+                      {s.kind !== "external" && (
+                        <RequestMint security={s.symbol} headroom={b.headroom} unallocated={b.unallocated ?? 0} hasToken onAct={act} busy={busy} burnOnly />
+                      )}
                     </>
                   )}
                 </div>
@@ -508,9 +662,11 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
         })}
       </section>
 
-      <RequestsSection data={data} isAdmin={isAdmin} onAct={act} busy={busy} w={w} sign={sign} />
+      <div id="requests" className="scroll-mt-24">
+        <RequestsSection data={data} isAdmin={isAdmin} onAct={act} busy={busy} w={w} sign={sign} />
+      </div>
 
-      <div className="mt-8 grid gap-4 lg:grid-cols-2">
+      <div id="filing" className="mt-8 grid gap-4 scroll-mt-24 lg:grid-cols-2">
         <div id="register-form">
           <RegisterSecurity key={editing?.symbol ?? "new"} onAct={act} busy={busy} w={w} sign={sign}
             asBroker={!isAdmin} preset={editing} onDone={() => setEditing(null)} />
@@ -519,11 +675,18 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
           securities={data.securities.map((x) => x.symbol)} />
       </div>
 
-      {portal === "fimco" && <KycSection token={token} />}
+      <div id="settings" className="scroll-mt-24"><NoticeContacts token={token} isAdmin={isAdmin} /></div>
 
-      {isAdmin && <OracleAdmin token={token} busy={busy} setBusy={setBusy} setErr={setErr} setNote={setNote} />}
+      {portal === "fimco" && <div id="customers" className="scroll-mt-24"><CustomersSection token={token} /></div>}
 
-      <section className="mt-8">
+      {isAdmin && (
+        <div id="prices" className="scroll-mt-24">
+          <OracleAdmin token={token} busy={busy} setBusy={setBusy} setErr={setErr} setNote={setNote}
+            external={data.securities.filter((x) => x.kind === "external").map((x) => x.symbol)} />
+        </div>
+      )}
+
+      <section id="attestations" className="mt-8 scroll-mt-24">
         <div className="eyebrow mb-2">Attestations</div>
         <div className="overflow-hidden rounded-2xl border hairline">
           {data.attestations.length === 0 ? (
@@ -541,6 +704,14 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
                   {a.expired && " · EXPIRED"}
                 </span>
               </span>
+              {a.hasDocument && (
+                <button
+                  onClick={() => void openAttestationDoc(token, a)}
+                  className="rounded-full border hairline px-2.5 py-1 text-[11px] hover:surface"
+                >
+                  Statement
+                </button>
+              )}
               <span className={`rounded-full px-2 py-0.5 text-[10px] uppercase ${
                 a.status === "approved" && !a.expired ? "bg-[var(--color-up)]/10 text-[var(--color-up)]"
                 : a.status === "rejected" ? "bg-[var(--color-down)]/10 text-[var(--color-down)]"
@@ -606,7 +777,7 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
         </div>
       </section>
 
-      <section className="mt-8">
+      <section id="issuance" className="mt-8 scroll-mt-24">
         <div className="eyebrow mb-2">Issuance log</div>
         <div className="overflow-hidden rounded-2xl border hairline">
           {data.issuance.length === 0 ? (
@@ -623,6 +794,8 @@ export function SecuritiesDesk({ portal = "desk" }: { portal?: "desk" | "fimco" 
           ))}
         </div>
       </section>
+        </div>
+      </div>
     </div>
   );
 }
@@ -632,102 +805,301 @@ type Kyc = {
   doc_type: string; doc_number: string | null; status: string; reason: string | null;
   reviewed_by: string | null; reviewed_at: string | null; created_at: string;
   doc_bytes: number | null; selfie_bytes: number | null; doc_mime: string | null;
+  /* Short-lived permits for the two images, minted by the listing. */
+  docGrant: string | null; selfieGrant: string | null;
 };
 
+
+
+type AdminUser = {
+  id: string; email: string; name: string | null; phone: string | null; nida_number: string | null;
+  kyc_status: string; created_at: string; deposits: number; settled_tzs: number;
+};
+type AdminOrder = {
+  id: string; side: string; symbol: string; qty: string | null; price: string | null;
+  usdc_amount: string | null; status: string; created_at: string; email: string;
+};
+type AdminWithdrawal = { id: string; amount: string; ref: string | null; created_at: string; email: string };
+
 /**
- * Every customer's verification, for the broker of record.
+ * The client-facing records, as the tabs a broker actually works in.
  *
- * Read-only: FIMCO keeps these records for compliance, CAPX makes the decision
- * on the admin page. Images load only when a row is opened.
+ * FIMCO had verifications and nothing else, so answering "what did this
+ * customer trade" meant asking CAPX. These are the same records the CAPX desk
+ * keeps — customers, orders, verifications, holdings, withdrawals — behind one
+ * search that filters whichever tab is open.
  */
-function KycSection({ token }: { token: string }) {
-  const [rows, setRows] = useState<Kyc[] | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+/**
+ * Where CAPX's decisions are sent.
+ *
+ * FIMCO keeps this themselves: they read the mail, and a list only CAPX can
+ * edit is a list that goes stale the first time somebody joins their desk.
+ * CAPX can see it but has no reason to change it, so the field is theirs.
+ */
+function NoticeContacts({ token, isAdmin }: { token: string; isAdmin: boolean }) {
+  const [value, setValue] = useState("");
+  const [saved, setSaved] = useState<string[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!token) return;
+    void fetch("/api/admin/contacts", { headers: { authorization: `Bearer ${token}` }, cache: "no-store" })
+      .then((r) => r.json())
+      .then((j) => { if (j.ok) { setSaved(j.emails); setValue(j.emails.join(", ")); } })
+      .catch(() => { /* the save will say so */ });
+  }, [token]);
+
+  const save = async () => {
+    setBusy(true); setMsg(null);
+    try {
+      const r = await fetch("/api/admin/contacts", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({ emails: value }),
+      });
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error ?? "Could not save");
+      setSaved(j.emails); setValue(j.emails.join(", "));
+      setMsg(j.emails.length
+        ? `Saved. Decisions go to ${j.emails.length === 1 ? j.emails[0] : `${j.emails.length} addresses`}.`
+        : "Saved. No addresses, so no email will be sent.");
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Could not save");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="mt-8 rounded-3xl border hairline p-5">
+      <div className="eyebrow">Email notices</div>
+      <p className="mt-1 text-[12px] leading-relaxed text-[var(--muted)]">
+        {isAdmin
+          ? "Where FIMCO is told when CAPX approves or rejects a filing. They keep this themselves."
+          : "Where we email you when CAPX approves or rejects an attestation or a mint. Separate several with commas."}
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <input
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !isAdmin) void save(); }}
+          readOnly={isAdmin}
+          placeholder="operations@fimco.co.tz, custody@fimco.co.tz"
+          className="min-w-0 flex-1 rounded-xl border hairline bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-[var(--color-accent)] read-only:text-[var(--muted)]"
+        />
+        {!isAdmin && (
+          <button onClick={() => void save()} disabled={busy}
+            className="rounded-full bg-[var(--fg)] px-5 py-2.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-40">
+            {busy ? "Saving…" : "Save"}
+          </button>
+        )}
+      </div>
+      {msg && <p className="mt-2 text-[12px] text-[var(--muted)]">{msg}</p>}
+      {!msg && saved?.length === 0 && (
+        <p className="mt-2 text-[12px] text-[var(--muted)]">
+          {isAdmin ? "FIMCO has not added an address yet." : "No address yet, so nothing is emailed."}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function CustomersSection({ token }: { token: string }) {
+  const [tab, setTab] = useState<"users" | "orders" | "kyc" | "holdings" | "withdrawals">("users");
   const [q, setQ] = useState("");
+  const [data, setData] = useState<{ users: AdminUser[]; orders: AdminOrder[]; withdrawals: AdminWithdrawal[] } | null>(null);
+  const [kyc, setKyc] = useState<Kyc[] | null>(null);
+  const [holders, setHolders] = useState<Holder[] | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+
   useEffect(() => {
     let alive = true;
-    fetch(`/api/admin/kyc?token=${encodeURIComponent(token)}`, { cache: "no-store" })
-      .then((r) => r.json())
-      .then((j) => { if (alive) setRows(j.ok ? j.submissions : []); })
-      .catch(() => { if (alive) setRows([]); });
+    const get = (url: string) =>
+      fetch(url, { headers: { authorization: `Bearer ${token}` }, cache: "no-store" })
+        .then((r) => r.json()).catch(() => null);
+    void Promise.all([get("/api/admin"), get("/api/admin/kyc"), get("/api/admin/holders")])
+      .then(([a, k, h]) => {
+        if (!alive) return;
+        setData(a?.ok
+          ? { users: a.users ?? [], orders: a.orders ?? [], withdrawals: a.withdrawals ?? [] }
+          : { users: [], orders: [], withdrawals: [] });
+        setKyc(k?.ok ? k.submissions : []);
+        setHolders(h?.ok ? h.holders : []);
+      });
     return () => { alive = false; };
   }, [token]);
-  const img = (id: string, which: "doc" | "selfie") =>
-    `/api/admin/kyc/image?id=${id}&which=${which}&token=${encodeURIComponent(token)}`;
-  const shown = (rows ?? []).filter((r) => {
-    const s = q.trim().toLowerCase();
-    return !s || [r.name, r.email, r.doc_number].some((v) => v?.toLowerCase().includes(s));
-  });
+
+  const s = q.trim().toLowerCase();
+  const hit = (...vals: (string | null | undefined)[]) => !s || vals.some((v) => v?.toLowerCase().includes(s));
+  const users = (data?.users ?? []).filter((u) => hit(u.email, u.name, u.phone, u.nida_number));
+  const orders = (data?.orders ?? []).filter((o) => hit(o.email, o.symbol, o.side, o.status));
+  const kycRows = (kyc ?? []).filter((r) => hit(r.name, r.email, r.doc_number));
+  const holdRows = (holders ?? []).filter((h) => hit(h.email, h.name, h.username, h.asset));
+  const wdRows = (data?.withdrawals ?? []).filter((w) => hit(w.email, w.ref));
+
+  const tabs = [
+    ["users", "Users", users.length],
+    ["orders", "Orders", orders.length],
+    ["kyc", "KYC", kycRows.length],
+    ["holdings", "Holdings", holdRows.length],
+    ["withdrawals", "Withdrawals", wdRows.length],
+  ] as const;
+
+  /* A grant, not the desk token: it names this one document, lapses in ten
+     minutes, and is worth nothing anywhere else if the URL leaks. */
+  const img = (r: Kyc, which: "doc" | "selfie") => {
+    const g = which === "doc" ? r.docGrant : r.selfieGrant;
+    return g ? `/api/admin/kyc/image?id=${r.id}&which=${which}&g=${encodeURIComponent(g)}` : "";
+  };
+  const money = (n: number, c = "TZS") => `${Math.round(n).toLocaleString()} ${c}`;
+  const loading = !data || kyc === null || holders === null;
+
   return (
     <section className="mt-8">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="eyebrow">Customers &amp; KYC</div>
-        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name, email or ID number"
-          className="w-64 max-w-full rounded-full border hairline bg-transparent px-3.5 py-1.5 text-[12px] outline-none focus:border-[var(--color-accent)]" />
+        <div className="eyebrow">Customers</div>
+        <input value={q} onChange={(e) => setQ(e.target.value)}
+          placeholder="Search name, email, ID number or security"
+          className="w-72 max-w-full rounded-full border hairline bg-transparent px-3.5 py-1.5 text-[12px] outline-none focus:border-[var(--color-accent)]" />
       </div>
-      <div className="overflow-hidden rounded-2xl border hairline">
-        {rows === null ? (
-          <p className="p-5 text-center text-sm text-[var(--muted)]">Loading…</p>
-        ) : shown.length === 0 ? (
-          <p className="p-5 text-center text-sm text-[var(--muted)]">No verifications{q ? " match" : " yet"}.</p>
-        ) : shown.map((r) => (
-          <div key={r.id} className="border-b hairline last:border-0">
-            <button onClick={() => setOpen(open === r.id ? null : r.id)}
-              className="flex w-full flex-wrap items-center gap-3 px-4 py-3 text-left hover:surface">
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-medium">{r.name ?? r.email}</span>
-                <span className="block truncate text-[11px] text-[var(--muted)]">
-                  {r.email} · {r.doc_type.replace(/_/g, " ")} {r.doc_number ?? ""} · submitted {dt(r.created_at)}
-                </span>
-              </span>
-              <span className={`rounded-full px-2 py-0.5 text-[10px] uppercase ${
-                r.status === "approved" ? "bg-[var(--color-up)]/10 text-[var(--color-up)]"
-                : r.status === "rejected" ? "bg-[var(--color-down)]/10 text-[var(--color-down)]"
-                : "surface text-[var(--muted)]"}`}>{r.status}</span>
-            </button>
-            {open === r.id && (
-              <div className="grid gap-3 px-4 pb-4 sm:grid-cols-2">
-                {/*
-                  * The document can be a PDF or an iPhone HEIC as well as a
-                  * photo. An <img> can show neither, which is how the ID came
-                  * out as a broken image beside a working selfie. PDFs are
-                  * embedded; HEIC, which only Safari decodes, opens in a new
-                  * tab where the system viewer can.
-                  */}
-                {!r.doc_bytes ? (
-                  <p className="text-[11px] text-[var(--muted)]">No document image.</p>
-                ) : r.doc_mime === "application/pdf" ? (
-                  <div>
-                    <iframe src={img(r.id, "doc")} title="ID document (PDF)"
-                      className="h-[480px] w-full rounded-xl border hairline bg-white" />
-                    <a href={img(r.id, "doc")} target="_blank" rel="noreferrer"
-                      className="mt-1 inline-block text-[11px] underline underline-offset-2">Open PDF full size ↗</a>
-                  </div>
-                ) : /heic|heif/i.test(r.doc_mime ?? "") ? (
-                  <a href={img(r.id, "doc")} target="_blank" rel="noreferrer"
-                    className="grid h-48 place-items-center rounded-xl border hairline surface text-center text-[12px] text-[var(--muted)]">
-                    <span>HEIC photo from an iPhone<br /><span className="font-medium text-[var(--fg)] underline">Open it ↗</span><br />Safari and Preview display it; Chrome cannot.</span>
-                  </a>
-                ) : (
-                  <a href={img(r.id, "doc")} target="_blank" rel="noreferrer" title="Open full size">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={img(r.id, "doc")} alt="ID document" className="max-h-[480px] w-full rounded-xl border hairline object-contain" />
-                  </a>
-                )}
-                {r.selfie_bytes ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={img(r.id, "selfie")} alt="Selfie" className="max-h-[480px] w-full rounded-xl border hairline bg-[var(--surface-2,transparent)] object-contain" />
-                ) : <p className="text-[11px] text-[var(--muted)]">No selfie.</p>}
-                <p className="text-[11px] text-[var(--muted)] sm:col-span-2">
-                  {r.reviewed_by ? `Reviewed by ${r.reviewed_by} on ${dt(r.reviewed_at)}.` : "Awaiting review by CAPX."}
-                  {r.reason && ` Reason: ${r.reason}`}
-                </p>
-              </div>
-            )}
-          </div>
+
+      <div className="scroll-thin -mx-1 mb-2 flex gap-1.5 overflow-x-auto px-1 pb-1">
+        {tabs.map(([k, label, n]) => (
+          <button key={k} onClick={() => { setTab(k); setOpen(null); }}
+            className={`shrink-0 rounded-full border px-3.5 py-1.5 text-[12.5px] font-medium transition-colors ${
+              tab === k ? "border-[var(--fg)] bg-[var(--fg)] text-[var(--bg)]" : "hairline hover:surface"}`}>
+            {label} <span className="tnum opacity-60">{n}</span>
+          </button>
         ))}
       </div>
+
+      <div className="overflow-hidden rounded-2xl border hairline">
+        {loading ? (
+          <p className="p-5 text-center text-sm text-[var(--muted)]">Loading…</p>
+        ) : tab === "users" ? (
+          users.length === 0 ? <Empty q={q} what="customers" /> : users.map((u) => (
+            <div key={u.id} className="flex flex-wrap items-center gap-3 border-b hairline px-4 py-3 last:border-0">
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium">{u.name ?? u.email}</span>
+                <span className="block truncate text-[11px] text-[var(--muted)]">
+                  {u.email}{u.phone ? ` · ${u.phone}` : ""}{u.nida_number ? ` · ${u.nida_number}` : ""}
+                </span>
+              </span>
+              <span className="tnum shrink-0 text-right text-[11px] text-[var(--muted)]">
+                <span className="block">{u.deposits} deposits · {money(Number(u.settled_tzs))}</span>
+                <span className="block">joined {dt(u.created_at)}</span>
+              </span>
+              <KycTag status={u.kyc_status} />
+            </div>
+          ))
+        ) : tab === "orders" ? (
+          orders.length === 0 ? <Empty q={q} what="orders" /> : orders.map((o) => (
+            <div key={o.id} className="flex flex-wrap items-center gap-3 border-b hairline px-4 py-2.5 text-[12px] last:border-0">
+              <span className={`w-10 shrink-0 font-medium ${o.side === "buy" ? "text-[var(--color-up)]" : "text-[var(--color-down)]"}`}>
+                {o.side === "buy" ? "Buy" : "Sell"}
+              </span>
+              <span className="w-16 shrink-0 font-medium">{o.symbol}</span>
+              <span className="min-w-0 flex-1 truncate text-[var(--muted)]">{o.email}</span>
+              <span className="tnum shrink-0">
+                {o.qty && Number(o.qty) > 0
+                  ? `${Number(o.qty).toLocaleString("en-US", { maximumFractionDigits: 8 })}${
+                      o.price && Number(o.price) > 0 ? ` @ ${Number(o.price).toLocaleString()} TZS` : ""}`
+                  : o.usdc_amount ? `$${Number(o.usdc_amount).toFixed(2)}` : "—"}
+              </span>
+              <span className={`shrink-0 text-[11px] ${
+                o.status === "settled" ? "text-[var(--muted)]" : "text-[var(--color-down)]"}`}>{o.status}</span>
+              <span className="shrink-0 text-[11px] text-[var(--muted)]">{dt(o.created_at)}</span>
+            </div>
+          ))
+        ) : tab === "holdings" ? (
+          holdRows.length === 0 ? <Empty q={q} what="holdings" /> : holdRows.map((h) => (
+            <div key={`${h.userId}-${h.asset}`} className="flex flex-wrap items-center gap-3 border-b hairline px-4 py-2.5 text-[12px] last:border-0">
+              <span className="w-16 shrink-0 font-medium">{h.asset}</span>
+              <span className="min-w-0 flex-1 truncate">
+                <span className="block truncate">{h.name ?? h.email}</span>
+                <span className="block truncate text-[11px] text-[var(--muted)]">{h.email}</span>
+              </span>
+              <span className="tnum shrink-0 text-right">
+                <span className="block">{h.qty.toLocaleString("en-US", { maximumFractionDigits: 8 })}</span>
+                <span className="block text-[11px] text-[var(--muted)]">
+                  {h.avgCost > 0 ? `avg ${money(h.avgCost, h.currency === "TZS" ? "TZS" : "USD")}` : "—"}
+                  {" · "}{h.trades} {h.trades === 1 ? "trade" : "trades"}
+                </span>
+              </span>
+            </div>
+          ))
+        ) : tab === "withdrawals" ? (
+          wdRows.length === 0 ? <Empty q={q} what="withdrawals" /> : wdRows.map((w) => (
+            <div key={w.id} className="flex flex-wrap items-center gap-3 border-b hairline px-4 py-2.5 text-[12px] last:border-0">
+              <span className="min-w-0 flex-1 truncate">{w.email}</span>
+              <span className="tnum shrink-0">{Math.abs(Number(w.amount)).toLocaleString()} TZS</span>
+              <span className="shrink-0 text-[11px] text-[var(--muted)]">{dt(w.created_at)}</span>
+            </div>
+          ))
+        ) : (
+          kycRows.length === 0 ? <Empty q={q} what="verifications" /> : kycRows.map((r) => (
+            <div key={r.id} className="border-b hairline last:border-0">
+              <button onClick={() => setOpen(open === r.id ? null : r.id)}
+                className="flex w-full flex-wrap items-center gap-3 px-4 py-3 text-left hover:surface">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{r.name ?? r.email}</span>
+                  <span className="block truncate text-[11px] text-[var(--muted)]">
+                    {r.email} · {r.doc_type.replace(/_/g, " ")} {r.doc_number ?? ""} · {dt(r.created_at)}
+                  </span>
+                </span>
+                <KycTag status={r.status} />
+              </button>
+              {open === r.id && (
+                <div className="grid gap-3 px-4 pb-4 sm:grid-cols-2">
+                  {r.doc_bytes ? (
+                    r.doc_mime === "application/pdf" ? (
+                      <iframe src={img(r, "doc")} title="ID document"
+                        className="h-[420px] w-full rounded-xl border hairline bg-white" />
+                    ) : /heic|heif/i.test(r.doc_mime ?? "") ? (
+                      <a href={img(r, "doc")} target="_blank" rel="noreferrer"
+                        className="grid h-40 place-items-center rounded-xl border hairline surface text-center text-[12px] text-[var(--muted)]">
+                        HEIC photo — <span className="underline">open it ↗</span>
+                      </a>
+                    ) : (
+                      <a href={img(r, "doc")} target="_blank" rel="noreferrer">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={img(r, "doc")} alt="ID document"
+                          className="max-h-[420px] w-full rounded-xl border hairline object-contain" />
+                      </a>
+                    )
+                  ) : <p className="text-[11px] text-[var(--muted)]">No document image.</p>}
+                  {r.selfie_bytes ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={img(r, "selfie")} alt="Selfie"
+                      className="max-h-[420px] w-full rounded-xl border hairline object-contain" />
+                  ) : <p className="text-[11px] text-[var(--muted)]">No selfie.</p>}
+                  <p className="text-[11px] text-[var(--muted)] sm:col-span-2">
+                    {r.reviewed_by ? `Reviewed by ${r.reviewed_by} on ${dt(r.reviewed_at)}.` : "Awaiting review by CAPX."}
+                    {r.reason && ` Reason: ${r.reason}`}
+                  </p>
+                </div>
+              )}
+            </div>
+          ))
+        )}
+      </div>
     </section>
+  );
+}
+
+function Empty({ q, what }: { q: string; what: string }) {
+  return <p className="p-5 text-center text-sm text-[var(--muted)]">No {what}{q ? " match" : " yet"}.</p>;
+}
+
+function KycTag({ status }: { status: string }) {
+  return (
+    <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] uppercase ${
+      status === "approved" ? "bg-[var(--color-up)]/10 text-[var(--color-up)]"
+      : status === "rejected" ? "bg-[var(--color-down)]/10 text-[var(--color-down)]"
+      : "surface text-[var(--muted)]"}`}>
+      {status}
+    </span>
   );
 }
 
@@ -1284,9 +1656,23 @@ function RegisterSecurity({ onAct, busy, asBroker = false, preset = null, onDone
   // Fixed per mount, so the preview is fresh after a replacement but stable while editing.
   const [bust] = useState(() => Date.now() % 1e6);
   const [f, setF] = useState({
-    symbol: preset?.symbol ?? "", name: preset?.name ?? "", tokenAddress: preset?.token_address ?? "",
+    symbol: preset?.symbol ?? "", name: preset?.name ?? "", isin: preset?.isin ?? "",
+    tokenAddress: preset?.token_address ?? "",
     decimals: String(preset?.decimals ?? 8), status: preset?.status ?? (asBroker ? "draft" : "live"),
   });
+  /*
+   * Two kinds of listing.
+   *
+   * A DSE share CAPX tokenises itself needs an attestation, a token and a
+   * mint. A token somebody else issued — a tokenised IPO — needs none of
+   * that: CAPX buys it, holds it, and the balance is the backing. The form
+   * asks which, because everything downstream differs.
+   */
+  const [ext, setExt] = useState({
+    kind: (preset?.kind ?? "dse") as "dse" | "external",
+    issuer: preset?.issuer ?? "", venue: preset?.venue ?? "", buyOnly: preset?.buyOnly ?? false,
+  });
+  const external = ext.kind === "external";
   const [logo, setLogo] = useState<string | null>(null);
   /** The logo already on file, shown until a new one is chosen. */
   const existingLogo = preset?.has_logo ? `/api/securities/logo?symbol=${encodeURIComponent(preset.symbol)}&v=${bust}` : null;
@@ -1301,6 +1687,7 @@ function RegisterSecurity({ onAct, busy, asBroker = false, preset = null, onDone
    */
   const listing = asBroker && !preset;
   const [hold, setHold] = useState({ quantity: "", locked: "", docRef: "", expiresAt: "" });
+  const [holdDoc, setHoldDoc] = useState<{ data: string; name: string } | null>(null);
   const hq = Number(hold.quantity) || 0;
   const hl = Number(hold.locked || hold.quantity) || 0;
   return (
@@ -1336,9 +1723,26 @@ function RegisterSecurity({ onAct, busy, asBroker = false, preset = null, onDone
         * below writes the address itself. FIMCO never sees the field; CAPX
         * only needs it for a token that was created outside the desk.
         */}
+      {/*
+        * The ISIN, which only matters for a share CAPX pledges at the CSD.
+        *
+        * An external token is somebody else's and is bought at a venue
+        * rather than locked at the exchange, so asking for one there would
+        * be asking for a number that does not apply.
+        */}
+      {!external && (
+        <Field label="ISIN · needed to pledge" v={f.isin}
+          on={(v) => setF({ ...f, isin: v.toUpperCase() })}
+          ph="TZ0000000001"
+          hint="How the CSD identifies the security — it will not accept a ticker. Leaving it blank keeps whatever is on file." />
+      )}
       {!asBroker && (
-        <Field label="Token address · optional" v={f.tokenAddress} on={(v) => setF({ ...f, tokenAddress: v })} ph="Leave blank — Create token fills it in"
-          hint="Only for a token that already exists on Base. Checked against the chain before it is saved." />
+        <Field label={external ? "Token address" : "Token address · optional"} v={f.tokenAddress}
+          on={(v) => setF({ ...f, tokenAddress: v })}
+          ph={external ? "0x… the token CAPX will hold" : "Leave blank — Create token fills it in"}
+          hint={external
+            ? "The issuer's own token on Base. Checked against the chain, and its decimals read from it."
+            : "Only for a token that already exists on Base. Checked against the chain before it is saved."} />
       )}
       {/*
         * Creating the token from here, signed by the issuer wallet.
@@ -1386,7 +1790,45 @@ function RegisterSecurity({ onAct, busy, asBroker = false, preset = null, onDone
             : "Square works best. Resized to 256px here before upload. Saving without one keeps the existing logo.")}
         </span>
       </label>
-{listing && (
+{!asBroker && (
+        <label className="mb-3 block">
+          <span className="eyebrow">Listing type</span>
+          <div className="mt-1.5 flex gap-2">
+            {([["dse", "CAPX tokenises it"], ["external", "Someone else's token"]] as const).map(([k, l]) => (
+              <button key={k} onClick={() => setExt({ ...ext, kind: k })}
+                className={`flex-1 rounded-xl border px-3 py-2 text-[12.5px] font-medium transition-colors ${
+                  ext.kind === k ? "border-[var(--fg)] bg-[var(--fg)] text-[var(--bg)]" : "hairline hover:surface"}`}>
+                {l}
+              </button>
+            ))}
+          </div>
+          <span className="mt-1 block text-[11px] text-[var(--muted)]">
+            {external
+              ? "CAPX buys this token and holds it; the treasury's balance is the backing. No attestation, no minting."
+              : "FIMCO attests custody, CAPX creates the token and mints against it."}
+          </span>
+        </label>
+      )}
+      {external && !asBroker && (
+        <>
+          <Field label="Issued by" v={ext.issuer} on={(v) => setExt({ ...ext, issuer: v })} ph="GetEquity"
+            hint="Named wherever this listing's backing is shown." />
+          <Field label="Where CAPX buys it" v={ext.venue} on={(v) => setExt({ ...ext, venue: v })}
+            ph="GetEquity Onchain pool · Base · pays in cNGN" hint="For the desk's own reference." />
+          <label className="mb-3 flex items-start gap-2.5 rounded-xl surface p-3 text-[12px]">
+            <input type="checkbox" checked={ext.buyOnly} onChange={(e) => setExt({ ...ext, buyOnly: e.target.checked })}
+              className="mt-0.5 h-4 w-4" />
+            <span>
+              <span className="font-medium">Buying only for now</span>
+              <span className="mt-0.5 block text-[11px] text-[var(--muted)]">
+                For an open IPO the venue does not buy back yet. Customers see why, and a sell is refused
+                rather than credited against something CAPX cannot sell.
+              </span>
+            </span>
+          </label>
+        </>
+      )}
+      {listing && (
         <div className="mb-3 rounded-2xl surface p-3.5">
           <div className="eyebrow">What FIMCO holds</div>
           <Field label="Shares held" v={hold.quantity} on={(v) => setHold({ ...hold, quantity: v.replace(/[^0-9.]/g, "") })} ph="1000" />
@@ -1399,10 +1841,19 @@ function RegisterSecurity({ onAct, busy, asBroker = false, preset = null, onDone
             <input type="date" value={hold.expiresAt} onChange={(e) => setHold({ ...hold, expiresAt: e.target.value })}
               className="mt-1.5 w-full rounded-xl border hairline bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-[var(--color-accent)]" />
           </label>
+          <div className="mt-3">
+            <DocAttach doc={holdDoc?.data ?? null} name={holdDoc?.name ?? null}
+              on={(d, n) => setHoldDoc(d && n ? { data: d, name: n } : null)} />
+          </div>
           {hl > hq && hq > 0 && <p className="mt-2 text-[11px] text-[var(--color-down)]">Tokenised cannot exceed the shares held.</p>}
         </div>
       )}
-      {!asBroker && (
+      {external && f.tokenAddress && (
+        <p className="-mt-1 mb-3 text-[11px] text-[var(--muted)]">
+          Decimals are read from the token itself when this is saved, so they cannot be set wrong here.
+        </p>
+      )}
+      {!asBroker && !external && (
               <Field label="Decimals" v={f.decimals} on={(v) => setF({ ...f, decimals: v })} ph="8"
         hint="Read from the token itself when an address is given." />
       )}
@@ -1429,21 +1880,24 @@ function RegisterSecurity({ onAct, busy, asBroker = false, preset = null, onDone
       )}
       <button
         onClick={() => void (async () => {
-          const ok = await onAct({ action: "register-security", ...f, decimals: Number(f.decimals), ...(logo ? { logo } : {}) });
+          const ok = await onAct({ action: "register-security", ...f, ...ext, decimals: Number(f.decimals), ...(logo ? { logo } : {}) });
           if (ok === false) return;
           if (listing) {
             const filed = await onAct({
               action: "attest", security: f.symbol, custodian: PRIMARY_BROKER, quantity: hq, locked: hl, docRef: hold.docRef,
               expiresAt: new Date(`${hold.expiresAt}T23:59:59Z`).toISOString(), listing: true,
+              document: holdDoc?.data ?? null, documentName: holdDoc?.name ?? null,
             });
             if (filed === false) return;
-            setF({ symbol: "", name: "", tokenAddress: "", decimals: "8", status: "draft" });
+            setF({ symbol: "", name: "", isin: "", tokenAddress: "", decimals: "8", status: "draft" });
             setHold({ quantity: "", locked: "", docRef: "", expiresAt: "" });
+            setHoldDoc(null);
             setLogo(null);
           }
           onDone?.();
         })()}
         disabled={busy || !f.symbol || !f.name
+          || (external && !/^0x[0-9a-fA-F]{40}$/.test(f.tokenAddress.trim()))
           || (listing && (!(hq > 0) || hl > hq || !hold.docRef.trim() || !hold.expiresAt))}
         className="mt-2 w-full rounded-full bg-[var(--fg)] py-2.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-40"
       >
@@ -1463,12 +1917,82 @@ function RegisterSecurity({ onAct, busy, asBroker = false, preset = null, onDone
  */
 export const PRIMARY_BROKER = "FIMCO";
 
+/**
+ * Downloads the document filed with an attestation.
+ *
+ * Fetched rather than linked because the route is behind the desk's token,
+ * and a token cannot ride on an anchor.
+ */
+async function openAttestationDoc(token: string, a: Attestation) {
+  const res = await fetch(`/api/admin/custody/document?id=${a.id}`, {
+    headers: { authorization: `Bearer ${token}` }, cache: "no-store",
+  });
+  if (!res.ok) return;
+  const url = URL.createObjectURL(await res.blob());
+  const el = document.createElement("a");
+  el.href = url; el.download = a.documentName || `${a.security}-attestation`;
+  document.body.appendChild(el); el.click(); el.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+/** About 4 MB of file once base64 has added its third. */
+const MAX_DOC = 5_600_000;
+
+/**
+ * The document behind the attestation: a pledge of shares, or the holding
+ * statement the reference points at.
+ *
+ * A reference number says a document exists somewhere. This is the document,
+ * so the person approving can read the thing they are approving rather than
+ * taking the number on trust.
+ */
+function DocAttach({ doc, name, on }: {
+  doc: string | null; name: string | null;
+  on: (doc: string | null, name: string | null) => void;
+}) {
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <label className="mb-3 block">
+      <span className="eyebrow">Attach the statement</span>
+      {doc ? (
+        <span className="mt-1.5 flex items-center gap-2 rounded-xl border hairline px-3.5 py-2.5 text-[13px]">
+          <span className="min-w-0 flex-1 truncate">{name}</span>
+          <button onClick={() => { on(null, null); setErr(null); }} className="text-[11px] text-[var(--muted)] underline">
+            Remove
+          </button>
+        </span>
+      ) : (
+        <input
+          type="file"
+          accept="application/pdf,image/*"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              const url = String(reader.result ?? "");
+              if (url.length > MAX_DOC) { setErr("That file is too large. Keep it under 4 MB."); return; }
+              setErr(null); on(url, file.name);
+            };
+            reader.readAsDataURL(file);
+          }}
+          className="mt-1.5 w-full text-[12px] file:mr-3 file:rounded-full file:border-0 file:bg-[var(--fg)] file:px-3 file:py-1.5 file:text-[12px] file:text-[var(--bg)]"
+        />
+      )}
+      <span className="mt-1 block text-[11px] text-[var(--muted)]">
+        {err ?? "PDF or photo, up to 4 MB. The pledge of shares or the holding statement itself."}
+      </span>
+    </label>
+  );
+}
+
 function FileAttestation({ onAct, busy, lockToBroker = false, securities = [] }: {
   onAct: (b: Record<string, unknown>) => Promise<boolean | void>; busy: boolean;
   /** FIMCO's own portal files as FIMCO; there is no party to choose. */
   lockToBroker?: boolean; securities?: string[];
 }) {
   const [f, setF] = useState({ security: "CRDB", custodian: PRIMARY_BROKER, quantity: "", locked: "", docRef: "", expiresAt: "" });
+  const [doc, setDoc] = useState<{ data: string; name: string } | null>(null);
   const [other, setOther] = useState(false);
   const q = Number(f.quantity) || 0;
   const l = Number(f.locked || f.quantity) || 0;
@@ -1529,6 +2053,8 @@ function FileAttestation({ onAct, busy, lockToBroker = false, securities = [] }:
           className="mt-1.5 w-full rounded-xl border hairline bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-[var(--color-accent)]"
         />
       </label>
+      <DocAttach doc={doc?.data ?? null} name={doc?.name ?? null}
+        on={(d, n) => setDoc(d && n ? { data: d, name: n } : null)} />
       {l > q && q > 0 && (
         <p className="mb-2 text-[11px] text-[var(--color-down)]">Locked cannot exceed the shares held.</p>
       )}
@@ -1536,7 +2062,8 @@ function FileAttestation({ onAct, busy, lockToBroker = false, securities = [] }:
         onClick={() => void onAct({
           action: "attest", ...f, quantity: q, locked: l,
           expiresAt: f.expiresAt ? new Date(`${f.expiresAt}T23:59:59Z`).toISOString() : "",
-        })}
+          document: doc?.data ?? null, documentName: doc?.name ?? null,
+        }).then((okay) => { if (okay !== false) setDoc(null); })}
         disabled={busy || !f.security || !f.custodian.trim() || !f.docRef.trim() || !(q > 0) || l > q || !f.expiresAt}
         className="mt-1 w-full rounded-full bg-[var(--fg)] py-2.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-40"
       >
@@ -1558,12 +2085,15 @@ function FileAttestation({ onAct, busy, lockToBroker = false, securities = [] }:
  * expecting an operator to type 2500000000000000000000 invites the kind of
  * mistake that prices a trade a thousand times wrong.
  */
-function OracleAdmin({ token, busy, setBusy, setErr, setNote }: {
+function OracleAdmin({ token, busy, setBusy, setErr, setNote, external }: {
   token: string; busy: boolean;
   setBusy: (b: boolean) => void;
   setErr: (s: string | null) => void;
   setNote: (s: string | null) => void;
+  /** Symbols CAPX prices by hand, which have no feed to age against. */
+  external: string[];
 }) {
+  const externalSymbols = new Set(external);
   const [f, setF] = useState({ symbol: "CRDB", price: "", source: "DSE reference (manual)" });
   const [quotes, setQuotes] = useState<{ symbol: string; price: number; source: string; updatedAt: string; fresh: boolean }[]>([]);
 
@@ -1630,25 +2160,55 @@ function OracleAdmin({ token, busy, setBusy, setErr, setNote }: {
 
       {quotes.length > 0 && (
         <div className="mt-4 overflow-hidden rounded-2xl border hairline">
+          {/*
+            * A row is the way to change that mark.
+            *
+            * The form opens on CRDB, so re-pricing anything else meant typing
+            * its symbol by hand with nothing to check it against — one typo
+            * away from marking the wrong security. Pressing a row loads it.
+            */}
           {quotes.map((q) => (
-            <div key={q.symbol} className="flex flex-wrap items-center gap-3 border-b hairline px-4 py-2.5 last:border-0">
+            <button
+              key={q.symbol}
+              onClick={() => setF({ symbol: q.symbol, price: String(q.price), source: q.source })}
+              title={`Edit ${q.symbol}'s price`}
+              className={`flex w-full flex-wrap items-center gap-3 border-b hairline px-4 py-2.5 text-left transition-colors last:border-0 hover:surface ${
+                f.symbol === q.symbol ? "surface" : ""}`}
+            >
               <span className="w-16 text-sm font-medium">{q.symbol}</span>
               <span className="tnum flex-1 text-sm">{q.price.toLocaleString()} TZS</span>
               <span className="text-[11px] text-[var(--muted)]">{q.source}</span>
               <span className="text-[11px] text-[var(--muted)]">{dt(q.updatedAt)}</span>
-              {/* A stale mark must be visible: settlement refuses to price
-                  against it, and the desk should say so before someone tries. */}
-              <span className={`rounded-full px-2 py-0.5 text-[10px] uppercase ${
-                q.fresh ? "bg-[var(--color-up)]/10 text-[var(--color-up)]" : "bg-[var(--color-down)]/10 text-[var(--color-down)]"}`}>
-                {q.fresh ? "live" : "stale"}
-              </span>
-            </div>
+              {/*
+                * A stale mark must be visible: settlement refuses to price
+                * against it, and the desk should say so before someone tries.
+                *
+                * Except where there is nothing to go stale against. A DSE
+                * share ages out because the exchange has stopped printing
+                * and our number is drifting from a market that is still
+                * moving; a listing CAPX prices by hand has no such feed, and
+                * trading does not stop for it. Calling that "stale" sent
+                * somebody looking for a fault that was not there.
+                */}
+              {(() => {
+                const manual = externalSymbols.has(q.symbol);
+                const label = manual ? "set by CAPX" : q.fresh ? "live" : "stale";
+                const tone = manual ? "surface text-[var(--muted)]"
+                  : q.fresh ? "bg-[var(--color-up)]/10 text-[var(--color-up)]"
+                  : "bg-[var(--color-down)]/10 text-[var(--color-down)]";
+                return <span className={`rounded-full px-2 py-0.5 text-[10px] uppercase ${tone}`}>{label}</span>;
+              })()}
+              <span className="text-[11px] text-[var(--muted)]">edit</span>
+            </button>
           ))}
         </div>
       )}
       <p className="mt-3 text-[11px] leading-relaxed text-[var(--muted)]">
-        Entered in whole shillings and stored with its source and timestamp. Settlement
-        refuses to price a trade against a mark that has gone stale.
+        Entered in whole shillings and stored with its source and timestamp. Press a row to
+        change that security&rsquo;s price. A DSE listing is re-marked automatically from the
+        exchange and stops trading if that stops happening; a listing CAPX prices by hand
+        has no feed to age against, so its mark stands until it is changed here. Set
+        again before then or it stops trading.
       </p>
     </section>
   );
@@ -1673,5 +2233,214 @@ function Field({ label, v, on, ph, hint }: {
         className="mt-1.5 w-full rounded-xl border hairline bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-[var(--color-accent)]" />
       {hint && <span className="mt-1 block text-[11px] text-[var(--muted)]">{hint}</span>}
     </label>
+  );
+}
+
+
+/**
+ * Pledge and release, with the state the exchange actually reports.
+ *
+ * The quantity is whole shares because the CSD refuses a decimal, and it is
+ * defaulted to the gap between what is issued and what is pledged — which is
+ * the number somebody almost always wants, and typing it by hand is how a
+ * digit goes missing.
+ */
+function PledgeControls({ symbol, isin, blocked, busy, onAct, csd, pledges }: {
+  symbol: string;
+  isin: string | null;
+  /** Why no instruction can be sent at all, when none can. */
+  blocked: string | null;
+  busy: boolean;
+  onAct: (body: Record<string, unknown>) => Promise<boolean>;
+  csd: { pledged: number | null; free: number | null; issued: number;
+         overIssued: number; headroom: number; note: string | null } | null;
+  pledges: { id: string; action: "hold" | "release"; quantity: number;
+             status: string; reason: string | null; createdAt: string }[];
+}) {
+  const suggested = csd && csd.pledged !== null ? Math.max(0, csd.overIssued) : 0;
+  const [qty, setQty] = useState("");
+  const n = Math.floor(Number(qty));
+  const valid = Number.isFinite(n) && n > 0;
+  const open = pledges.filter((p) => p.status === "sending" || p.status === "unconfirmed");
+
+  return (
+    <div className="mt-3 rounded-2xl surface p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="eyebrow">At the exchange</div>
+        <div className="tnum text-[12px] text-[var(--muted)]">
+          {csd?.pledged === null || !csd
+            ? csd?.note ?? "not configured"
+            : <>pledged {csd.pledged.toLocaleString()} · free {(csd.free ?? 0).toLocaleString()}</>}
+        </div>
+      </div>
+
+      {/* Said here rather than discovered on a refusal: without an ISIN the
+          CSD has no way to know which security is meant, so the buttons
+          cannot work and the reason is not guessable from them. */}
+      {!isin && (
+        <p className="mt-2 text-[11px] text-[#b45309]">
+          No ISIN on file, so this security cannot be pledged. Add one with Edit above.
+        </p>
+      )}
+      {/* A setting missing for the whole desk rather than this security, so
+          it is worded that way — pressing the button would otherwise report
+          it as though this one listing were at fault. */}
+      {blocked && (
+        <p className="mt-2 text-[11px] text-[#b45309]">
+          Nothing can be pledged yet: {blocked}. Reading the exchange still works.
+        </p>
+      )}
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <input
+          value={qty} onChange={(e) => setQty(e.target.value)} inputMode="numeric"
+          placeholder={suggested > 0 ? `${suggested} to cover what is issued` : "Whole shares"}
+          className="w-56 rounded-full border hairline bg-transparent px-3.5 py-1.5 text-[12px] outline-none focus:border-[var(--color-accent)]"
+        />
+        <button
+          disabled={busy || !valid || !isin || !!blocked}
+          onClick={() => void (async () => {
+            if (await onAct({ action: "pledge", security: symbol, quantity: n })) setQty("");
+          })()}
+          className="rounded-full bg-[var(--fg)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--bg)] disabled:opacity-40"
+        >
+          Pledge
+        </button>
+        <button
+          disabled={busy || !valid || !isin || !!blocked}
+          onClick={() => void (async () => {
+            if (await onAct({ action: "release-pledge", security: symbol, quantity: n })) setQty("");
+          })()}
+          className="rounded-full border hairline px-3.5 py-1.5 text-[12px] disabled:opacity-40"
+        >
+          Release
+        </button>
+      </div>
+
+      {/*
+        * An instruction that has not settled.
+        *
+        * The one state worth putting in front of somebody: the exchange took
+        * it and the holdings have not moved, or it never got an answer at
+        * all. Neither may be resent — their guide forbids it and there is no
+        * lookup by our own reference — so the only action offered is to read
+        * the holdings again.
+        */}
+      {open.map((p) => (
+        <div key={p.id} className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-[#b45309]/40 bg-[#b45309]/[0.06] px-3 py-2 text-[11px] text-[#b45309]">
+          <span className="tnum">
+            {p.action === "hold" ? "Pledge" : "Release"} of {p.quantity.toLocaleString()} —{" "}
+            {p.status === "sending" ? "sent, no answer received" : "accepted, holdings have not moved"}
+          </span>
+          <span className="text-[var(--muted)]">{p.reason ?? ""}</span>
+          <button
+            disabled={busy}
+            onClick={() => void onAct({ action: "confirm-pledge", id: p.id })}
+            className="ml-auto rounded-full border hairline px-2.5 py-0.5 text-[11px] text-[var(--fg)] disabled:opacity-40"
+          >
+            Check again
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+
+/**
+ * What the exchange holds, beside what CAPX has issued against it.
+ *
+ * Two findings, and they are not the same severity. Issued beyond pledged is
+ * over-issuance: tokens exist that no lock backs, and it is the only line
+ * here that is an emergency. Pledged beyond issued is headroom — shares
+ * locked that nothing has been minted against — which is a number to know
+ * and not a problem to fix.
+ */
+function CsdReconciliation({ csd }: {
+  csd: {
+    readable: boolean; account: string | null; unreadableBecause: string | null;
+    rows: { symbol: string; total: number | null; free: number | null;
+            pledged: number | null; reserved: number | null;
+            pendingSale: number | null; pendingBuy: number | null;
+            issued: number; clientHeld: number; overIssued: number;
+            headroom: number; note: string | null }[];
+  };
+}) {
+  const breached = csd.rows.filter((r) => r.overIssued > 0);
+
+  return (
+    <div className={`rounded-3xl border p-5 ${
+      breached.length ? "border-[var(--color-down)]/50 bg-[var(--color-down)]/[0.05]" : "hairline"}`}>
+      <div className="flex flex-wrap items-baseline justify-between gap-3">
+        <div>
+          <div className="eyebrow">Exchange reconciliation</div>
+          <div className="mt-1 text-[12px] text-[var(--muted)]">
+            What the CSD says is locked, against what CAPX has issued
+            {csd.account ? ` · account ${csd.account}` : ""}
+          </div>
+        </div>
+        <div className={`text-sm font-medium ${
+          breached.length ? "text-[var(--color-down)]" : "text-[var(--color-up)]"}`}>
+          {!csd.readable ? "—" : breached.length ? `${breached.length} over-issued` : "Covered"}
+        </div>
+      </div>
+
+      {/*
+        * Unreadable is said, never shown as zeros. A reconciliation reporting
+        * nothing pledged would read as a total breach when it is an outage,
+        * and that is the most alarming possible rendering of a network
+        * problem.
+        */}
+      {!csd.readable && (
+        <p className="mt-3 rounded-xl border border-[#b45309]/40 bg-[#b45309]/[0.06] px-3 py-2 text-[11px] text-[#b45309]">
+          The exchange could not be read, so nothing below is a comparison.
+          These are CAPX&rsquo;s own figures only.
+          {csd.unreadableBecause && (
+            <>
+              {" "}
+              {/* The cause, for CAPX's desk. It never goes to the exchange's
+                  own portal, which has no business seeing which of our
+                  settings is wrong. */}
+              <span className="text-[var(--muted)]">Reason: {csd.unreadableBecause}.</span>
+            </>
+          )}
+        </p>
+      )}
+
+      <div className="mt-4 grid gap-1.5">
+        {csd.rows.map((r) => (
+          <div key={r.symbol}
+               className="flex flex-wrap items-center gap-3 rounded-xl surface px-3.5 py-2 text-[12px]">
+            <span className="w-14 shrink-0 font-medium">{r.symbol}</span>
+            <span className="tnum shrink-0 text-[var(--muted)]">
+              issued {r.issued.toLocaleString()}
+            </span>
+            <span className="tnum shrink-0 text-[var(--muted)]">
+              · pledged {r.pledged === null ? "—" : r.pledged.toLocaleString()}
+            </span>
+            <span className="tnum hidden shrink-0 text-[var(--muted)] lg:inline">
+              · free {r.free === null ? "—" : r.free.toLocaleString()}
+              {(r.pendingSale ?? 0) > 0 && ` · ${r.pendingSale} selling`}
+            </span>
+            <span className={`ml-auto shrink-0 whitespace-nowrap ${
+              r.overIssued > 0 ? "text-[var(--color-down)]"
+                : r.pledged === null ? "text-[var(--muted)]" : "text-[var(--color-up)]"}`}>
+              {r.overIssued > 0
+                ? `${r.overIssued.toLocaleString()} unbacked`
+                : r.pledged === null ? (r.note ?? "unknown")
+                : r.headroom > 0 ? `${r.headroom.toLocaleString()} headroom` : "exact"}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      {breached.length > 0 && (
+        <p className="mt-3 rounded-xl border border-[var(--color-down)]/40 bg-[var(--color-down)]/[0.06] px-3 py-2 text-[11px] text-[var(--color-down)]">
+          Tokens exist that the exchange has not locked shares against. Pledge the
+          difference, or burn down to what is pledged — until then the filed
+          attestation is backing them and the CSD is not.
+        </p>
+      )}
+    </div>
   );
 }

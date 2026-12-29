@@ -1,7 +1,9 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { isDeskPath } from "@/lib/desks";
 import { motion } from "motion/react";
 import { useAccount } from "wagmi";
 import { useCapimonAccount } from "@/lib/useCapimonAccount";
@@ -51,6 +53,19 @@ const TABS = [
     ),
   },
   {
+    href: "/activity", label: "Activity",
+    // A receipt with a fold in it: what this page is, rather than a clock,
+    // which would say "history" — and history is not what people come for.
+    icon: (
+      <>
+        <path
+          fillRule="evenodd"
+          d="M5.2 3.4A1.6 1.6 0 0 1 6.8 1.8h7.35a1.6 1.6 0 0 1 1.13.47l3.45 3.45a1.6 1.6 0 0 1 .47 1.13V20.6a1.6 1.6 0 0 1-1.6 1.6H6.8a1.6 1.6 0 0 1-1.6-1.6V3.4Zm3.3 7.5a1 1 0 0 0 0 2h7a1 1 0 1 0 0-2h-7Zm0 4a1 1 0 1 0 0 2h4.4a1 1 0 1 0 0-2H8.5Z"
+        />
+      </>
+    ),
+  },
+  {
     href: "/settings", label: "Account",
     icon: (
       <>
@@ -78,15 +93,102 @@ export function MobileTabs() {
   const { isConnected } = useAccount();
   const { account } = useCapimonAccount();
 
+  /*
+   * Pinned to what you can actually see.
+   *
+   * `position: fixed; bottom: 0` anchors to the *layout* viewport, and on iOS
+   * that is not the strip of screen you are looking at: Safari's toolbar
+   * animates in and out over it, and the two viewports disagree for the
+   * length of every animation. The bar is told to sit at the bottom the whole
+   * time and obeys — of a rectangle that is not where the bottom appears to
+   * be — so it slides as you scroll and settles when you stop.
+   *
+   * The visual viewport reports the difference. Correcting for it puts the
+   * bar on the edge of the visible area rather than the edge of the document,
+   * which is the one the thumb is aiming at. On a device where the two never
+   * diverge — Android, a desktop, an installed app with no toolbar — the gap
+   * is zero and this does nothing at all.
+   *
+   * A keyboard collapses the visual viewport by several hundred pixels. That
+   * is not a toolbar and the bar should stay where it is rather than climbing
+   * the screen over the field being typed into, so corrections are capped.
+   */
+  const barRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const vv = window.visualViewport;
+    const el = barRef.current;
+    if (!vv || !el) return;
+
+    let frame = 0;
+    const apply = () => {
+      frame = 0;
+      const gap = document.documentElement.clientHeight - (vv.height + vv.offsetTop);
+      el.style.transform = gap > 0.5 && gap < 160
+        ? `translate3d(0, ${-gap}px, 0)`
+        : "translateZ(0)";
+    };
+    // Coalesced: these fire continuously through a scroll, and moving the bar
+    // more than once a frame is work nobody can see.
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(apply); };
+
+    apply();
+    vv.addEventListener("resize", schedule);
+    vv.addEventListener("scroll", schedule);
+    window.addEventListener("scroll", schedule, { passive: true });
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      vv.removeEventListener("resize", schedule);
+      vv.removeEventListener("scroll", schedule);
+      window.removeEventListener("scroll", schedule);
+    };
+    // Re-run once the bar actually exists: on the first render of a session
+    // there is no account yet and therefore no <nav> to hold, so an effect
+    // with no dependencies would attach to nothing and never try again.
+  }, [isConnected, account]);
+
   if (!isConnected && !account) return null;
+  /* A desk has its own navigation; a customer tab bar across the bottom of it
+     is a row of links out of the work somebody is in the middle of. */
+  if (isDeskPath(path)) return null;
+
+  /*
+   * Home is wherever your money is.
+   *
+   * For a signed-in customer the landing page is an advertisement for a thing
+   * they already bought, and the portfolio is what they actually opened the
+   * app to see — so Home points there and the separate Portfolio tab goes,
+   * because two tabs to one page is a tab wasted. Somebody browsing without
+   * an account still gets the landing page, which for them is the point.
+   *
+   * The bar is otherwise untouched: three destinations on a phone is as many
+   * as a thumb can aim at without looking.
+   */
+  const tabs = account
+    ? TABS.filter((t) => t.href !== "/portfolio").map((t) =>
+        t.href === "/" ? { ...t, href: "/portfolio" } : t)
+    : TABS;
 
   return (
     <>
     {/* Clearance for the fixed bar, scoped to when the bar actually exists. */}
     <div className="h-[4.25rem] md:hidden" />
-    <nav className="safe-b fixed inset-x-0 bottom-0 z-50 border-t hairline bg-[var(--bg)] md:hidden">
+    {/*
+      * translateZ(0) puts the bar on its own compositor layer.
+      *
+      * iOS repaints fixed elements lazily during momentum scrolling, so a bar
+      * painted with the page appears to slide up into the content and snap
+      * back when the scroll stops. Its own layer is moved by the compositor
+      * instead of being redrawn, which is what keeps it still. Not
+      * will-change: a layer promoted for the whole session is what blanks the
+      * ticker, and this needs promoting only while it exists.
+      */}
+    <nav
+      ref={barRef}
+      style={{ transform: "translateZ(0)" }}
+      className="safe-b fixed inset-x-0 bottom-0 z-50 border-t hairline bg-[var(--bg)] md:hidden"
+    >
       <div className="flex">
-        {TABS.map((t) => {
+        {tabs.map((t) => {
           const active = t.href === "/" ? path === "/" : path.startsWith(t.href);
           return (
             <Link

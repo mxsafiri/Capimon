@@ -75,6 +75,36 @@ html.dark {
 }
 
 /*
+ * No overflow on the root, and none on the body.
+ *
+ * Either of them clipping is enough to unseat `position: fixed` on iOS: the
+ * tab bar stops being measured against the viewport and rides up into the
+ * content as the page scrolls, settling back when it stops. The rules are
+ * also where the spec gets slippery — an overflow on one axis can force the
+ * other to compute as `auto`, quietly turning the root into a scroll
+ * container — and a fixed bar that depends on that not happening is a bar
+ * that will drift again on the next engine.
+ *
+ * The sideways clip moved to a wrapper around the page content instead. It
+ * contains everything that could overflow, and the bar is its sibling rather
+ * than its descendant, so nothing can capture it.
+ */
+html { scroll-behavior: smooth; }
+
+/* The clip, on content only. */
+.page-clip { overflow-x: clip; }
+
+/*
+ * No rubber-band.
+ *
+ * Overscrolling past the end of the document bounces the whole page on iOS,
+ * and a fixed element bounces with it — the other half of the drifting
+ * bottom bar, and the half that shows up in the installed app where there is
+ * no toolbar to blame.
+ */
+html, body { overscroll-behavior-y: none; }
+
+/*
  * Local themes for the navigation.
  *
  * Everything in the bar reads its colours from the page tokens, so redefining
@@ -103,16 +133,26 @@ html.dark {
   color-scheme: dark;
 }
 
-/* `clip` (not `hidden`) — `hidden` makes the element a scroll container, which
-   breaks window scrolling and position:sticky on descendants. */
-html { scroll-behavior: smooth; overflow-x: clip; }
-
 /* App-like on phones: fill the dynamic viewport, respect the notch and home
    indicator, and never rubber-band horizontally. */
 @supports (height: 100dvh) {
   .min-h-screen-d { min-height: 100dvh; }
 }
-.safe-b { padding-bottom: env(safe-area-inset-bottom); }
+/*
+ * The bottom inset, frozen.
+ *
+ * `env(safe-area-inset-bottom)` is not a constant on iOS. With
+ * viewport-fit=cover it reads 0 while Safari's toolbar occupies that strip
+ * and about 34px once the toolbar collapses — and it changes *during* the
+ * collapse animation, every time a scroll starts or stops. A bar padded with
+ * it therefore grows and shrinks by 34px as you scroll, which is the bottom
+ * navigation appearing to drift. The box never moved; its padding did.
+ *
+ * So the live value is only the starting point. `SafeArea` measures it, keeps
+ * the largest it has seen, and writes that to --safe-b, which settles within
+ * a second of load and then does not move again until the phone is rotated.
+ */
+.safe-b { padding-bottom: var(--safe-b, env(safe-area-inset-bottom)); }
 .safe-t { padding-top: env(safe-area-inset-top); }
 .safe-x { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
 
@@ -123,13 +163,21 @@ html { scroll-behavior: smooth; overflow-x: clip; }
 
 button, a { -webkit-tap-highlight-color: transparent; }
 
+/*
+ * The horizontal clip lives on <html> alone.
+ *
+ * On iOS Safari a clip on <body> takes the fixed tab bar with it: the bar
+ * stops being positioned against the viewport and drifts up into the content
+ * mid-scroll, settling back only when the scroll ends. One clip is enough to
+ * stop the page rubber-banding sideways, and the root is the one that does it
+ * without claiming the bar.
+ */
 body {
   background: var(--bg);
   color: var(--fg);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  overflow-x: clip;
 }
 
 ::selection { background: var(--color-accent); color: #fff; }
@@ -183,7 +231,16 @@ body { font-variation-settings: "wdth" 100; }
 
 /* --- motion ------------------------------------------------------ */
 @keyframes marquee { from { transform: translate3d(0,0,0); } to { transform: translate3d(-50%,0,0); } }
-.marquee-track { animation: marquee var(--marquee-duration, 40s) linear infinite; will-change: transform; }
+/*
+ * No will-change here.
+ *
+ * It promotes the strip to its own layer for the entire session, and on iOS a
+ * layer that has been promoted that long comes back from the background blank
+ * often enough to matter — the animation still running, the content gone. The
+ * transform animates on the compositor regardless; the hint bought nothing
+ * and cost the one failure nobody can diagnose from a screenshot.
+ */
+.marquee-track { animation: marquee var(--marquee-duration, 40s) linear infinite; }
 
 /* Nothing behind an overlay needs to keep animating. Paused rather than hidden,
    so the strip resumes mid-scroll instead of jumping. */
@@ -245,4 +302,56 @@ html {
 }
 a, button, input, select, textarea, label, [role="button"] {
   touch-action: manipulation;
+}
+
+/* A line that changes without moving. Used by the trade strip, where a
+   movement would pull the eye off the prices it sits above. */
+@keyframes fade-in { from { opacity: 0 } to { opacity: 1 } }
+.fade-in { animation: fade-in 420ms ease-out; }
+
+/*
+ * The trade strip changing line.
+ *
+ * It lifts a couple of pixels as it fades, which reads as one thing
+ * replacing another rather than text being rewritten in place. Two pixels,
+ * not ten: past that it stops being a transition and starts being motion
+ * competing with the prices.
+ */
+@keyframes feed-in {
+  from { opacity: 0; transform: translateY(3px) }
+  to   { opacity: 1; transform: translateY(0) }
+}
+.feed-in { animation: feed-in 460ms cubic-bezier(0.22, 1, 0.36, 1); }
+
+/*
+ * The three bars that say a market is open.
+ *
+ * Scaled from the bottom so the bars grow out of a shared baseline, which is
+ * what makes it read as a chart rather than as three blinking lights. The
+ * cycle is long and the range narrow: a tape that jitters looks like trouble,
+ * and this is meant to look like weather.
+ */
+@keyframes live-bar {
+  0%, 100% { transform: scaleY(0.55) }
+  50%      { transform: scaleY(1) }
+}
+.live-bar {
+  transform-origin: bottom;
+  animation: live-bar 1.9s ease-in-out infinite;
+}
+
+/* A ring that breathes under the live dot. Slow, because it is weather. */
+@keyframes pulse-ring {
+  0%   { transform: scale(1);   opacity: 0.55 }
+  70%  { transform: scale(2.4); opacity: 0 }
+  100% { transform: scale(2.4); opacity: 0 }
+}
+.pulse-ring { animation: pulse-ring 2.4s cubic-bezier(0, 0, 0.2, 1) infinite; }
+
+/* Somebody who asked for less movement gets none of this. */
+@media (prefers-reduced-motion: reduce) {
+  .feed-in { animation: fade-in 200ms ease-out; }
+  .pulse-ring { animation: none; opacity: 0.35; }
+  /* Still a small chart, just a still one. */
+  .live-bar { animation: none; }
 }

@@ -224,6 +224,16 @@ export async function swapTzsToUsdc(amountTzs: number) {
   const result = await swap({ userId, from: "NTZS", to: "USDC", amount: amountTzs });
 
   /*
+   * From here the shillings are gone.
+   *
+   * Every refusal below this line is a refusal about money that has already
+   * moved, so each one carries what it moved. Without that the caller sees
+   * only a failed order and has nothing to unwind from — which is how a
+   * conversion becomes a shortfall nobody can trace.
+   */
+  const moved = { tzsSpent: amountTzs };
+
+  /*
    * Take what the swap says it produced, never a balance delta.
    *
    * The omnibus is one shared account: a sweep, another customer's order or a
@@ -245,8 +255,11 @@ export async function swapTzsToUsdc(amountTzs: number) {
 
   const usdc = reported > 0 ? reported : quoted;
   if (!(usdc > 0)) {
-    throw new NtzsError("swap_incomplete",
-      "The swap reported no USDC output, and no rate was available to price it.", 409);
+    throw Object.assign(
+      new NtzsError("swap_incomplete",
+        "The swap reported no USDC output, and no rate was available to price it.", 409),
+      { swapped: moved },
+    );
   }
 
   /*
@@ -256,23 +269,41 @@ export async function swapTzsToUsdc(amountTzs: number) {
    * the book that everyone else pays for.
    */
   if (quoted > 0 && usdc > quoted * 1.05) {
-    throw new NtzsError(
-      "swap_output_implausible",
-      `The swap reported ${usdc.toFixed(6)} USDC for ${amountTzs.toLocaleString()} TZS, but that is ` +
-      `only worth about ${quoted.toFixed(6)}. Not trading on a figure that does not add up.`,
-      409,
+    throw Object.assign(
+      new NtzsError(
+        "swap_output_implausible",
+        `The swap reported ${usdc.toFixed(6)} USDC for ${amountTzs.toLocaleString()} TZS, but that is ` +
+        `only worth about ${quoted.toFixed(6)}. Not trading on a figure that does not add up.`,
+        409,
+      ),
+      { swapped: { ...moved, usdc: quoted } },
     );
   }
 
-  // Confirm the money is really there before it is spent, without using the
-  // reading as the amount.
-  const after = await omnibusBalances();
-  if (after.usdc + 1e-9 < usdc) {
-    throw new NtzsError("swap_incomplete",
-      `Swapped ${amountTzs.toLocaleString()} TZS but the omnibus shows ${after.usdc.toFixed(6)} USDC ` +
-      `against ${usdc.toFixed(6)} expected.`, 409);
-  }
-
+  /*
+   * No balance check here, and that is the fix rather than an omission.
+   *
+   * This used to read the omnibus back and refuse if it held less USDC than
+   * the swap had just produced. The omnibus is one shared account — the
+   * comment forty lines above says exactly that, as the reason never to
+   * derive this swap's output from a balance delta — and the same fact
+   * invalidates a balance reading as proof. Every buy sweeps the omnibus to
+   * the treasury on its way to trading, so a second order running behind the
+   * first read a balance the first had already taken, and threw.
+   *
+   * It threw *after* the swap. The shillings had left, the customer had not
+   * been debited, and the money sat as USDC on its way to the treasury with
+   * the ledger still claiming shillings nobody held. A verification step that
+   * invents the exact failure it exists to prevent is worse than no
+   * verification.
+   *
+   * What actually protects this is upstream and downstream. Upstream: the
+   * output is the swap's own report, bounded by a quote taken beforehand, so
+   * a misread field cannot become a purchase nobody funded. Downstream:
+   * ensureTreasuryFunded confirms on-chain that the USDC reached the treasury
+   * — with retries — before a single share is bought. The money is checked
+   * where it is going, not in a room everybody walks through.
+   */
   return { usdc, tzsSpent: amountTzs };
 }
 
@@ -318,4 +349,145 @@ export async function ensureTreasuryUsdc(need: number) {
   // Sweep whatever is now in the omnibus across to the treasury.
   const { swept } = await ensureTreasuryFunded(need, to);
   return { converted, swept };
+}
+
+/**
+ * Swaps a USDC balance back into shillings.
+ *
+ * The mirror of `swapTzsToUsdc`, and it exists because of what happens when
+ * that one half-succeeds. A shilling buy converts first and trades second; if
+ * the trade fails, the customer's money is correctly recorded as USDC — and
+ * then there was no way back. They could buy a US share with it or withdraw
+ * it, but not return it to the currency they started in, which for somebody
+ * whose whole balance is shillings is a one-way door they never chose to walk
+ * through.
+ *
+ * Every safeguard from the other direction applies here for the same reasons.
+ * The conversion is priced before it is made, so there is an independent
+ * ceiling. The output is taken from what the swap reports rather than from a
+ * balance delta, because the omnibus is one shared account and differencing
+ * it attributes every other customer's movement to this one. And a reported
+ * figure above the quote is refused rather than credited: crediting too much
+ * is a hole in the book that everyone else pays for.
+ */
+export async function swapUsdcToTzs(amountUsdc: number) {
+  const caps = await capabilities();
+  if (!caps.wallets.available) {
+    throw new NtzsError("wallets_required",
+      "Converting a dollar balance needs the 'wallets' capability.", 503);
+  }
+  const { swap, getSwapRate } = await import("./ntzs");
+  const userId = await omnibusUserId();
+
+  const before = await omnibusBalances();
+  if (before.usdc + 1e-9 < amountUsdc) {
+    throw new NtzsError("insufficient_omnibus_usdc",
+      `The omnibus holds ${before.usdc.toFixed(2)} USDC against ${amountUsdc.toFixed(2)} to convert.`,
+      409);
+  }
+
+  const quote = await getSwapRate("USDC", "NTZS", amountUsdc);
+  const quoted = Number(quote.expectedOutput ?? 0);
+
+  const result = await swap({ userId, from: "USDC", to: "NTZS", amount: amountUsdc });
+
+  const reported = Number(
+    (result as Record<string, unknown>).toAmount
+    ?? (result as Record<string, unknown>).outputAmount
+    ?? (result as Record<string, unknown>).amountOut
+    ?? (result as Record<string, unknown>).ntzsAmount
+    ?? 0,
+  );
+
+  const tzs = reported > 0 ? reported : quoted;
+  if (!(tzs > 0)) {
+    throw new NtzsError("swap_incomplete",
+      "The swap reported no shilling output, and no rate was available to price it.", 409);
+  }
+  if (quoted > 0 && tzs > quoted * 1.05) {
+    throw new NtzsError("swap_output_implausible",
+      `The swap reported ${Math.round(tzs).toLocaleString()} TZS for ${amountUsdc.toFixed(2)} USDC, ` +
+      `but that is only worth about ${Math.round(quoted).toLocaleString()}. ` +
+      `Not crediting a figure that does not add up.`, 409);
+  }
+
+  return { usdcSpent: amountUsdc, tzs };
+}
+
+/**
+ * The most CAPX could actually pay out in shillings right now.
+ *
+ * Distinct from what a customer is owed, and the distinction is the whole
+ * point. Their balance is a claim on CAPX; this is what CAPX can presently
+ * honour. The two are usually the same and diverge exactly when it matters —
+ * when enough gain has been realised that the ledger owes more shillings than
+ * anybody paid in, which is money that exists as shares in custody rather
+ * than as cash.
+ *
+ * Counts only what can be moved. The omnibus shillings, plus the omnibus
+ * dollars at the live rate because those can be swapped back, plus the ramp
+ * float where the ramp is the rail — that float can pay somebody out even
+ * though it cannot be transferred anywhere else, which is the one thing it is
+ * good for.
+ *
+ * Fails open. If none of these can be read, the caller gets `null` and should
+ * carry on: refusing a legitimate withdrawal because an RPC was slow would be
+ * a worse failure than the one this exists to prevent.
+ */
+export async function payoutCapacityTzs(): Promise<number | null> {
+  try {
+    const [omnibus, rate] = await Promise.all([
+      omnibusBalances(),
+      import("./ntzs").then(async (m) => {
+        const r = await m.getSwapRate("NTZS", "USDC", 100_000);
+        const out = Number(r.expectedOutput ?? 0);
+        return out > 0 ? out / 100_000 : 0;
+      }).catch(() => 0),
+    ]);
+
+    let capacity = omnibus.tzs;
+    if (rate > 0 && omnibus.usdc > 0) capacity += omnibus.usdc / rate;
+
+    /*
+     * The settlement float, counted only here.
+     *
+     * It backs balances and cannot be transferred out — which makes it
+     * useless for funding a trade and perfectly good for funding a payout,
+     * since a payout is the one direction it moves in.
+     */
+    const ramp = await import("./ntzs")
+      .then((m) => m.rampBalance())
+      .then((b) => Number(b.usdcBalance ?? b.balance ?? b.usdc ?? 0))
+      .catch(() => 0);
+    if (rate > 0 && ramp > 0) capacity += ramp / rate;
+
+    /*
+     * The treasury's dollars, which the payout path already spends.
+     *
+     * Leaving these out was simply wrong. `ensureNtzsHasTzs` funds a
+     * disbursement by sending treasury USDC to the omnibus and swapping it,
+     * so a payout can reach this money — and a capacity figure that cannot
+     * see what the payout path spends will refuse, or now queue, withdrawals
+     * that would have gone through.
+     *
+     * It matters most for US shares. Those settle in dollars: selling one is
+     * a real on-chain swap, so the proceeds and the gain arrive as treasury
+     * USDC rather than as shillings in the omnibus. Without this line a
+     * customer who sold Apple at a profit could be queued against a float
+     * that was holding their money the whole time.
+     *
+     * Discounted by the same 2% the funding path adds for the swap's own
+     * spread, so the figure is what can actually be delivered rather than
+     * what is nominally held.
+     */
+    const treasuryUsdc = await import("./treasury")
+      .then((m) => m.treasuryHoldings())
+      .then((h) => Number(h?.usdc ?? 0))
+      .catch(() => 0);
+    if (rate > 0 && treasuryUsdc > 0) capacity += (treasuryUsdc / 1.02) / rate;
+
+    return capacity;
+  } catch {
+    return null;
+  }
 }

@@ -41,6 +41,11 @@ export type DseMarket = {
   name: string;
   logo: string | null;
   status: string;
+  /** "dse" — CAPX tokenised it; "external" — CAPX bought and holds someone else's token. */
+  kind: "dse" | "external";
+  issuer: string | null;
+  /** True while the venue does not allow selling back (an open IPO). */
+  buyOnly: boolean;
   /** Shillings per share, from the oracle. */
   price: number;
   /** False when the mark has aged past the contract's window. */
@@ -53,6 +58,18 @@ export type DseMarket = {
   clientShares: number;
   /** What is left to sell. */
   availableShares: number;
+  /**
+   * The most clients may hold before new buys stop, from measured DSE depth.
+   *
+   * Null when the depth cannot be read, which does not cap. Separate from
+   * `haltReason` because it is one-sided on purpose: a book past its cap
+   * refuses new money and keeps paying people out. Halting a sell because a
+   * position is hard to liquidate would trap exactly the customers the
+   * measurement is worried about.
+   */
+  depthCapShares: number | null;
+  /** Shares that may still be bought before the cap binds. */
+  buyHeadroomShares: number | null;
   feeBps: number;
   tradable: boolean;
   /** Why not, when it is not. */
@@ -77,40 +94,77 @@ export async function dseMarket(symbol: string): Promise<DseMarket | null> {
   if (!sec) return null;
   const S = sec.symbol;
 
-  // Kicked off, never awaited: whoever loaded this page is not waiting on a
-  // chain write, and the next reader gets the fresher mark.
-  refreshIfStale(S);
+  /*
+   * Kicked off, never awaited: whoever loaded this page is not waiting on a
+   * chain write, and the next reader gets the fresher mark.
+   *
+   * Only for a share the exchange actually prints. An external listing —
+   * a tokenised IPO, another issuer's equity — has no DSE quote to fetch, so
+   * this would be a lookup that can only fail.
+   */
+  if (sec.kind !== "external") refreshIfStale(S);
 
-  const [oracle, custodyShares, liabilities] = await Promise.all([
+  const [oracle, custodyShares, liabilities, depthCapShares] = await Promise.all([
     readOraclePrice(S).catch(() => null),
     treasuryShares(sec).catch(() => 0),
     totalLiabilities().catch(() => []),
+    /* Only a DSE-traded share has exchange depth to measure; an external
+       token is bought at another venue and this says nothing about it. */
+    sec.kind === "external"
+      ? Promise.resolve(null)
+      : import("./dseDepth").then((m) => m.securityCap(S)).catch(() => null),
   ]);
 
   const clientShares = liabilities.find((l) => l.asset === S)?.amount ?? 0;
   const availableShares = Math.max(0, floorTo(custodyShares - clientShares, QTY_DP));
+  const buyHeadroomShares = depthCapShares === null
+    ? null
+    : Math.max(0, floorTo(depthCapShares - clientShares, QTY_DP));
 
   let haltReason: string | null = null;
   // Going live is CAPX's decision on the desk; until then nobody can buy.
   if (sec.status !== "live") haltReason = sec.status === "suspended"
     ? `${S} trading is suspended.` : `${S} is not open for trading yet.`;
   else if (!oracle) haltReason = `No price has been published for ${S} yet.`;
-  else if (!oracle.fresh) haltReason = `The ${S} price is stale — the exchange has not printed recently enough to trade against.`;
+  /*
+   * Staleness halts a share that is supposed to price itself, and only that.
+   *
+   * A DSE price going quiet means the exchange has stopped printing and our
+   * mark is drifting away from a market that is still moving — trading on is
+   * how a settlement ends up at yesterday's number. An external listing has
+   * no such feed: its price is one CAPX set deliberately and it stands until
+   * CAPX sets another. Ageing it out halted a market for no reason anybody
+   * could act on, since there was nothing to refresh it from.
+   */
+  else if (!oracle.fresh && sec.kind !== "external") {
+    haltReason = `The ${S} price is stale — the exchange has not printed recently enough to trade against.`;
+  }
   else if (!(oracle.price > 0)) haltReason = `The published ${S} price is zero.`;
-  else if (custodyShares <= 0) haltReason = `No ${S} shares are held in custody.`;
+  else if (custodyShares <= 0) {
+    haltReason = sec.kind === "external"
+      ? `CAPX holds no ${S} yet.`
+      : `No ${S} shares are held in custody.`;
+  }
 
   return {
     symbol: S,
     name: sec.name,
     logo: sec.logo,
     status: sec.status,
+    kind: sec.kind,
+    issuer: sec.issuer,
+    buyOnly: sec.buyOnly,
     price: oracle?.price ?? 0,
-    fresh: oracle?.fresh ?? false,
+    // A price CAPX maintains by hand is current by definition: it is what we
+    // last said it was, and nothing else was going to update it.
+    fresh: sec.kind === "external" ? !!oracle : (oracle?.fresh ?? false),
     updatedAt: oracle?.updatedAt ?? null,
     source: oracle?.source ?? null,
     custodyShares,
     clientShares,
     availableShares,
+    depthCapShares,
+    buyHeadroomShares,
     feeBps: FEE_BPS,
     tradable: haltReason === null,
     haltReason,
@@ -141,12 +195,13 @@ export type Quote = {
  * charge it — taking it in shares would leave CAPX accruing fractions of a
  * security it would then have to account for.
  */
-export function quoteBuyTzs(price: number, tzs: number): Quote {
-  const fee = feeEnabled ? roundTo((tzs * FEE_BPS) / 10_000, TZS_DP) : 0;
+export function quoteBuyTzs(price: number, tzs: number, feeBpsOverride?: number): Quote {
+  const bps = feeBpsOverride ?? FEE_BPS;
+  const fee = bps > 0 ? roundTo((tzs * bps) / 10_000, TZS_DP) : 0;
   const netTzs = roundTo(tzs - fee, TZS_DP);
   // Floor the shares: the customer is never credited more than their shillings
   // bought, and the difference stays as backing rather than being conjured.
-  return { side: "buy", price, tzs: roundTo(tzs, TZS_DP), netTzs, fee, qty: floorTo(netTzs / price, QTY_DP), feeBps: FEE_BPS };
+  return { side: "buy", price, tzs: roundTo(tzs, TZS_DP), netTzs, fee, qty: floorTo(netTzs / price, QTY_DP), feeBps: bps };
 }
 
 /**
@@ -165,10 +220,11 @@ export function sellQtyOrAll(requested: number, held: number): number {
   return remainder > 0 && remainder < DUST_SHARES ? held : requested;
 }
 
-export function quoteSellQty(price: number, qty: number): Quote {
+export function quoteSellQty(price: number, qty: number, feeBpsOverride?: number): Quote {
+  const bps = feeBpsOverride ?? FEE_BPS;
   const gross = roundTo(qty * price, TZS_DP);
-  const fee = feeEnabled ? roundTo((gross * FEE_BPS) / 10_000, TZS_DP) : 0;
-  return { side: "sell", price, tzs: roundTo(gross - fee, TZS_DP), netTzs: gross, fee, qty: roundTo(qty, QTY_DP), feeBps: FEE_BPS };
+  const fee = bps > 0 ? roundTo((gross * bps) / 10_000, TZS_DP) : 0;
+  return { side: "sell", price, tzs: roundTo(gross - fee, TZS_DP), netTzs: gross, fee, qty: roundTo(qty, QTY_DP), feeBps: bps };
 }
 
 /** Shares a shilling amount buys, for the "how many do I get" display. */

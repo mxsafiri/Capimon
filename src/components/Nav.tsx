@@ -1,8 +1,10 @@
 "use client";
 
+import { Arrow } from "./icons/Arrow";
 import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
+import { isDeskPath } from "@/lib/desks";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { createPortal } from "react-dom";
@@ -59,6 +61,16 @@ export function Nav() {
   const { t } = useT();
   const signedIn = !!account || isConnected;
   const links = LINKS.filter((l) => !(l.hideWhenSignedIn && signedIn));
+  /*
+   * The operations desks are not the website.
+   *
+   * Markets, Portfolio and Open account are for customers; on a desk they are
+   * a row of links to somewhere else above work that has its own navigation,
+   * and they make an internal tool look like a marketing page. The desks keep
+   * the wordmark and lose the rest.
+   */
+  const isDesk = isDeskPath(path);
+  const navLinks = isDesk ? [] : links;
   // The menu belongs to the route it was opened on, so navigating closes it.
   const [menuAt, setMenuAt] = useState<string | null>(null);
   const menu = menuAt === path;
@@ -104,7 +116,8 @@ export function Nav() {
         className={`pointer-events-auto overflow-hidden transition-[height,opacity] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] ${
           scrolled ? "h-0 opacity-0" : "h-9 opacity-100"} ${glass ? "scope-glass" : ""}`}
       >
-        <LiveStrip tone={glass ? "glass" : "page"} />
+        {/* Not on a desk: the DSE portal must never quote a US price. */}
+        {!isDesk && <LiveStrip tone={glass ? "glass" : "page"} />}
       </div>
 
       <div className={`px-2 transition-[padding] duration-500 sm:px-3 ${pill ? "pt-2 sm:pt-3" : "pt-0"}`}>
@@ -123,7 +136,7 @@ export function Nav() {
             </Link>
 
             <div className="hidden items-center gap-0.5 md:flex">
-              {links.map((l) => {
+              {navLinks.map((l) => {
                 const active = path === l.href || path.startsWith(l.href + "/") || (l.menu === "learn" && path === "/proof");
                 const isOpen = l.menu && open === l.menu;
                 return (
@@ -153,12 +166,13 @@ export function Nav() {
               * rather than off the bell, so it lines up with the bar's right edge.
               */}
             <div className="relative flex items-center gap-2" onMouseEnter={hide}>
-              <div className="hidden xl:block"><LiveSpotlight /></div>
-              <LangToggle />
+              {!isDesk && <div className="hidden xl:block"><LiveSpotlight /></div>}
+              {!isDesk && <LangToggle />}
               <ThemeToggle />
               {/* Renders nothing when signed out, so it never crowds a visitor. */}
-              <NotificationBell />
-              <WalletButton />
+              {/* A customer sign-in on an operations desk invites the wrong account. */}
+              {!isDesk && <NotificationBell />}
+              {!isDesk && <WalletButton />}
               {/*
                 * Only while there is no tab bar: once someone is signed in the
                 * bar along the bottom carries the same destinations.
@@ -224,7 +238,7 @@ export function Nav() {
                     </button>
                   </div>
                   <div className="mt-5 grid gap-1">
-                    {[...links, { href: "/proof", label: "Proof of reserves" }].map((l) => (
+                    {(isDesk ? [] : [...links, { href: "/proof", label: "Proof of reserves" }]).map((l) => (
                       <Link
                         key={l.href}
                         href={l.href}
@@ -234,9 +248,11 @@ export function Nav() {
                       </Link>
                     ))}
                   </div>
-                  <div className="mt-4 border-t hairline pt-4 [&>div>button]:w-full">
-                    <WalletButton />
-                  </div>
+                  {!isDesk && (
+                    <div className="mt-4 border-t hairline pt-4 [&>div>button]:w-full">
+                      <WalletButton />
+                    </div>
+                  )}
                 </motion.div>
               </>
             )}
@@ -286,7 +302,7 @@ function MarketsMenu({ onPick }: { onPick: () => void }) {
         ))}
         <MenuRow href="/markets" onPick={onPick}
           icon={<span className="text-[13px]">TSh</span>}
-          title={t("Tanzanian shares")} sub={t("Bought in shillings, settled the same day")} />
+          title={t("Tanzanian shares")} sub={t("Traded 24/7 in shillings, settled the same day")} />
       </div>
       <div>
         <MenuHead>{t("United States")}</MenuHead>
@@ -298,7 +314,7 @@ function MarketsMenu({ onPick }: { onPick: () => void }) {
               ${m.price.toFixed(2)}</span>} />
         ))}
         <Link href="/markets" onClick={onPick} className="mt-1 block px-3 py-2 text-[13px] text-[var(--muted)] transition-colors hover:text-[var(--fg)]">
-          {t("All markets")} →
+          {t("All markets")} <Arrow />
         </Link>
       </div>
       {/* The picture tile: where the market is. */}
@@ -306,8 +322,8 @@ function MarketsMenu({ onPick }: { onPick: () => void }) {
         <Image src="/home/dar-aerial.jpg" alt="" fill sizes="320px" className="object-cover transition-transform duration-700 group-hover:scale-105" />
         <span className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
         <span className="absolute inset-x-0 bottom-0 p-4">
-          <span className="block text-[15px] font-medium leading-snug text-white">{t("Tanzanian shares, in shillings, same day.")}</span>
-          <span className="mt-2 inline-flex items-center gap-1 text-[12px] text-white/80">{t("Buy CRDB in shillings")} →</span>
+          <span className="block text-[15px] font-medium leading-snug text-white">{t("Tanzanian shares, traded 24/7 in shillings.")}</span>
+          <span className="mt-2 inline-flex items-center gap-1 text-[12px] text-white/80">{t("Buy CRDB in shillings")} <Arrow /></span>
         </span>
       </Link>
     </div>

@@ -4,6 +4,8 @@ import Link from "next/link";
 
 import { useState } from "react";
 import { passwordProblem } from "@/lib/passwordRule";
+import { cleanUsername } from "@/lib/usernameRule";
+import { useT } from "@/lib/i18n";
 import { IdCapture, type Captured } from "./IdCapture";
 
 /** The documents a Tanzanian account can be opened against. */
@@ -65,6 +67,48 @@ export function AccountForm({
   const [ids, setIds] = useState<Captured>({ doc: null, selfie: null, docKind: "image" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /*
+   * A free handle to offer when the one they chose is taken.
+   *
+   * Being told "that username is taken" and nothing else is the point where
+   * people give up on the field, so the server returns one that is not and
+   * the form offers it as a single tap.
+   */
+  const [suggestion, setSuggestion] = useState<string | null>(null);
+  /*
+   * The forgotten-password detour.
+   *
+   * Opened inside the same box rather than on another page: somebody who has
+   * just failed to sign in is already where they need to be, and sending them
+   * away to a separate screen is how a two-field task becomes an abandoned
+   * one. `sent` is set whether or not an account matched — the form must not
+   * become a way to find out who has one.
+   */
+  const [forgot, setForgot] = useState(false);
+  const [sent, setSent] = useState(false);
+  const { t } = useT();
+
+  const requestReset = async () => {
+    setBusy(true); setError(null);
+    try {
+      await fetch("/api/account/reset", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: form.email }),
+      });
+      setSent(true);
+    } catch {
+      /*
+       * A request that never arrived is a different thing from one that found
+       * no account, and saying "check your inbox" when nothing was sent is
+       * simply untrue. Reporting it leaks nothing: the failure happened
+       * before any account was looked at.
+       */
+      setError(t("Could not reach CAPX. Check your connection and try again."));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const submit = async () => {
     setBusy(true); setError(null);
@@ -75,7 +119,10 @@ export function AccountForm({
         body: JSON.stringify(mode === "signup" ? { ...form, docType, acceptedTerms: agreed } : form),
       });
       const j = await r.json();
-      if (!j.ok) throw new Error(j.error ?? "Could not continue");
+      if (!j.ok) {
+        if (j.code === "username_taken" && j.suggestion) setSuggestion(j.suggestion);
+        throw new Error(j.error ?? t("Could not continue"));
+      }
 
       /*
        * Filed straight after, on the session the registration just opened.
@@ -100,7 +147,7 @@ export function AccountForm({
 
       await onDone();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Something went wrong");
+      setError(e instanceof Error ? e.message : t("Something went wrong"));
     } finally {
       setBusy(false);
     }
@@ -144,12 +191,62 @@ export function AccountForm({
                 : "text-[var(--color-up)]"
               : "text-[var(--muted)]"
           }`}>
-            {key === "password" && form.password && !passwordProblem(form.password) ? "Password looks good" : hint}
+            {key === "password" && form.password && !passwordProblem(form.password) ? t("Password looks good") : hint}
           </span>
         )}
       </label>
     );
   };
+
+  /*
+   * The reset panel, shown in place of the form.
+   *
+   * It keeps whatever was typed in the email box, because the person who
+   * needs it has almost always just typed their email into it.
+   */
+  if (forgot) {
+    return (
+      <div>
+        {sent ? (
+          <>
+            <p className="text-[15px] font-medium">{t("Check your email.")}</p>
+            <p className="mt-2 text-[13px] leading-relaxed text-[var(--muted)]">
+              {t("If there is a CAPX account for that email or username, a link to set a new password is on its way. It works once and expires in an hour.")}
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="text-[15px] font-medium">{t("Forgot your password?")}</p>
+            <p className="mt-2 text-[13px] leading-relaxed text-[var(--muted)]">
+              {t("Enter the email or username on the account and we will send a link to set a new one.")}
+            </p>
+            <input
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              onKeyDown={(e) => { if (e.key === "Enter" && form.email) void requestReset(); }}
+              autoComplete="username"
+              placeholder={t("you@example.com or @handle")}
+              className="mt-4 w-full rounded-xl border hairline bg-transparent px-4 py-3 text-sm outline-none placeholder:text-[var(--muted)] focus:border-[var(--color-accent)]"
+            />
+            <button
+              onClick={() => void requestReset()}
+              disabled={busy || !form.email}
+              className="mt-3 w-full rounded-full bg-[var(--fg)] py-3.5 text-sm font-medium text-[var(--bg)] transition-transform active:scale-95 disabled:opacity-50"
+            >
+              {busy ? t("Working…") : t("Send the link")}
+            </button>
+            {error && <p className="mt-3 text-xs leading-snug text-[var(--color-down)]">{error}</p>}
+          </>
+        )}
+        <button
+          onClick={() => { setForgot(false); setSent(false); setError(null); }}
+          className="mt-4 w-full rounded-full border hairline py-2.5 text-[13px] font-medium hover:surface"
+        >
+          {t("Back to sign in")}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div>
@@ -162,30 +259,49 @@ export function AccountForm({
               mode === m ? "bg-[var(--bg)] shadow-sm" : "text-[var(--muted)]"
             }`}
           >
-            {m === "signup" ? "New account" : "Sign in"}
+            {m === "signup" ? t("New account") : t("Sign in")}
           </button>
         ))}
       </div>
 
       <div className={`grid gap-2.5 ${compact ? "mt-4" : ""}`}>
         {mode === "signup"
-          ? field("email", "Email", { type: "email", autoComplete: "email", placeholder: "you@example.com" })
-          : field("email", "Email or username", { autoComplete: "username", placeholder: "you@example.com or @handle" })}
-        {field("password", "Password", {
+          ? field("email", t("Email"), { type: "email", autoComplete: "email", placeholder: "you@example.com" })
+          : field("email", t("Email or username"), { autoComplete: "username", placeholder: "you@example.com or @handle" })}
+        {field("password", t("Password"), {
           type: "password",
           autoComplete: mode === "signup" ? "new-password" : "current-password",
-          hint: mode === "signup" ? "10+ characters, letters and numbers" : undefined,
+          hint: mode === "signup" ? t("10+ characters, letters and numbers") : undefined,
         })}
         {mode === "signup" && (
           <>
-            {field("username", "Username", {
-              autoComplete: "username", placeholder: "optional",
-              hint: "3–20 letters, numbers or _",
+            {field("username", t("Username"), {
+              autoComplete: "username", placeholder: t("optional"),
+              hint: t("Optional — 3 characters or more"),
             })}
-            {field("name", "Full name", { autoComplete: "name", placeholder: "As on your NIDA" })}
-            {field("phone", "Mobile money number", { inputMode: "numeric", placeholder: "255712345678" })}
+            {/*
+              What the handle will actually be saved as.
+              Capitals, spaces and an "@" are tidied up rather than refused, so
+              this says what happened instead of leaving someone to find out
+              from their profile later.
+            */}
+            {form.username && cleanUsername(form.username) !== form.username && (
+              <p className="-mt-1 text-[11px] text-[var(--muted)]">
+                {t("Saved as")} @{cleanUsername(form.username) || "—"}
+              </p>
+            )}
+            {suggestion && (
+              <button
+                onClick={() => { setForm((f) => ({ ...f, username: suggestion })); setSuggestion(null); setError(null); }}
+                className="-mt-1 self-start rounded-full border hairline px-3 py-1 text-[11px] font-medium hover:surface"
+              >
+                {t("Use")} @{suggestion}
+              </button>
+            )}
+            {field("name", t("Full name"), { autoComplete: "name", placeholder: t("As on your NIDA") })}
+            {field("phone", t("Mobile money number"), { inputMode: "numeric", placeholder: "255712345678" })}
             <div>
-              <span className="eyebrow">Identity document</span>
+              <span className="eyebrow">{t("Identity document")}</span>
               <div className="mt-1.5 grid grid-cols-2 gap-1.5">
                 {DOCS.map((d) => (
                   <button
@@ -195,14 +311,14 @@ export function AccountForm({
                       docType === d.id ? "border-[var(--fg)] bg-[var(--fg)] text-[var(--bg)]" : "hairline hover:surface"
                     }`}
                   >
-                    {d.label}
+                    {t(d.label)}
                   </button>
                 ))}
               </div>
             </div>
-            {field("nidaNumber", DOCS.find((d) => d.id === docType)!.field, {
+            {field("nidaNumber", t(DOCS.find((d) => d.id === docType)!.field), {
               inputMode: docType === "nida" ? "numeric" : "text",
-              placeholder: DOCS.find((d) => d.id === docType)!.ph,
+              placeholder: t(DOCS.find((d) => d.id === docType)!.ph),
               hint: docType === "nida"
                 ? `${form.nidaNumber.replace(/\D/g, "").length}/20`
                 : undefined,
@@ -216,8 +332,8 @@ export function AccountForm({
           <IdCapture onChange={setIds} compact={compact} />
           <p className="mt-2 text-[11px] leading-relaxed text-[var(--muted)]">
             {ids.doc && ids.selfie
-              ? "Both photos attached. They go to verification as soon as your account is open."
-              : "Needed to verify the account. You can add them later, but you will not be able to trade until they are checked."}
+              ? t("Both photos attached. They go to verification as soon as your account is open.")
+              : t("Needed to verify the account. You can add them later, but you will not be able to trade until they are checked.")}
           </p>
         </div>
       )}
@@ -231,15 +347,15 @@ export function AccountForm({
             className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-[var(--fg)]"
           />
           <span className="text-[12px] leading-snug text-[var(--muted)]">
-            I have read and agree to the{" "}
+            {t("I have read and agree to the")}{" "}
             <Link href="/terms" target="_blank" className="underline underline-offset-2 hover:text-[var(--fg)]">
-              terms of service
+              {t("terms of service")}
             </Link>{" "}
-            and{" "}
+            {t("and")}{" "}
             <Link href="/privacy" target="_blank" className="underline underline-offset-2 hover:text-[var(--fg)]">
-              privacy policy
+              {t("privacy policy")}
             </Link>
-            , and I am not a United States person.
+            {t(", and I am not a United States person.")}
           </span>
         </label>
       )}
@@ -249,10 +365,19 @@ export function AccountForm({
         disabled={busy || !form.email || !form.password || (mode === "signup" && !agreed)}
         className="mt-4 w-full rounded-full bg-[var(--fg)] py-3.5 text-sm font-medium text-[var(--bg)] transition-transform hover:scale-[1.02] active:scale-95 disabled:opacity-50"
       >
-        {busy ? "Working…" : submitLabel ?? (mode === "signup" ? "Create account" : "Sign in")}
+        {busy ? t("Working…") : submitLabel ?? (mode === "signup" ? t("Create account") : t("Sign in"))}
       </button>
 
       {error && <p className="mt-3 text-xs leading-snug text-[var(--color-down)]">{error}</p>}
+
+      {mode === "signin" && (
+        <button
+          onClick={() => { setForgot(true); setError(null); }}
+          className="mt-3 w-full text-center text-[12.5px] text-[var(--muted)] underline underline-offset-2 hover:text-[var(--fg)]"
+        >
+          {t("Forgot your password?")}
+        </button>
+      )}
     </div>
   );
 }

@@ -7,6 +7,7 @@ import { dseSecurity } from "@/lib/dseSecurities";
 import { CrdbPanel } from "@/components/CrdbPanel";
 import { CrdbChart } from "@/components/CrdbChart";
 import { CrdbIntro } from "@/components/CrdbIntro";
+import { Comments } from "@/components/Comments";
 
 /*
  * US tickers are generated at build time; a DSE listing registered on the desk
@@ -49,9 +50,10 @@ export default async function AssetPage({ params }: { params: Promise<{ symbol: 
     return (
       <main className="mx-auto w-full max-w-3xl px-4 pb-24 pt-3 sm:px-6 sm:pt-10">
         <CrdbIntro symbol={d.symbol} name={d.name} />
-        <CrdbChart symbol={d.symbol} />
+        <CrdbChart symbol={d.symbol} external={d.kind === "external"} />
         <div className="mt-3" />
         <CrdbPanel symbol={d.symbol} showHeader={false} />
+        <Comments symbol={d.symbol} />
       </main>
     );
   }

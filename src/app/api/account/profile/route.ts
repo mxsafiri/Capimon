@@ -2,11 +2,9 @@ import { NextResponse } from "next/server";
 import { db, migrate } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { requireDb, bad, boom } from "@/lib/apiHelpers";
+import { cleanUsername, usernameProblem, suggestUsername } from "@/lib/usernameRule";
 
 export const dynamic = "force-dynamic";
-
-/** Letters, digits and underscore — what reads as a handle and survives a URL. */
-const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
 
 /**
  * An avatar is stored as a resized data URL on the row.
@@ -31,22 +29,89 @@ export async function PATCH(req: Request) {
     await migrate();
     const sql = db();
 
+    /*
+     * Changing a password, which is its own operation.
+     *
+     * Kept apart from the rest of the form: it needs the current password
+     * before it will do anything, and it answers on its own rather than
+     * being folded into a save that also touched a display name. Somebody
+     * who leaves a phone unlocked should not have their password changed by
+     * whoever picks it up.
+     */
+    if (body.newPassword !== undefined) {
+      const { verifyPassword, hashPassword, passwordProblem } = await import("@/lib/auth");
+      const current = String(body.currentPassword ?? "");
+      const next = String(body.newPassword ?? "");
+
+      const [row] = await sql<{ password_hash: string | null }[]>`
+        select password_hash from capx.users where id = ${user.id}`;
+      if (!row?.password_hash) {
+        return bad("This account has no password to change.", "no_password");
+      }
+      if (!(await verifyPassword(current, row.password_hash))) {
+        return bad("That is not your current password.", "wrong_password");
+      }
+      const problem = passwordProblem(next);
+      if (problem) return bad(problem, "weak_password");
+      if (await verifyPassword(next, row.password_hash)) {
+        return bad("That is the password you already have.", "same_password");
+      }
+
+      await sql`update capx.users set password_hash = ${await hashPassword(next)} where id = ${user.id}`;
+      return NextResponse.json({ ok: true, passwordChanged: true });
+    }
+
     // Only the fields actually supplied are touched, so saving one thing from
     // one screen cannot blank another that was never on it.
     const patch: Record<string, string | null> = {};
 
     if (body.username !== undefined) {
-      const username = String(body.username ?? "").trim();
-      if (username && !USERNAME_RE.test(username)) {
-        return bad("A username is 3–20 characters, using letters, numbers or underscore.");
-      }
+      // Cleaned rather than refused, the same way the sign-up form treats it.
+      const username = cleanUsername(body.username);
       if (username) {
-        const taken = await sql<{ id: string }[]>`
-          select id::text from capx.users
-           where lower(username) = ${username.toLowerCase()} and id <> ${user.id} limit 1`;
-        if (taken.length) return bad("That username is already taken.", "username_taken");
+        const problem = usernameProblem(username);
+        if (problem) return bad(problem);
+
+        const isTaken = async (candidate: string) =>
+          (await sql<{ id: string }[]>`
+            select id::text from capx.users
+             where lower(username) = ${candidate} and id <> ${user.id} limit 1`).length > 0;
+
+        if (await isTaken(username)) {
+          const suggestion = await suggestUsername(username, isTaken);
+          return NextResponse.json(
+            { ok: false, code: "username_taken", suggestion,
+              error: suggestion
+                ? `That username is taken. ${suggestion} is free.`
+                : "That username is already taken." },
+            { status: 400 });
+        }
       }
       patch.username = username || null;
+    }
+
+    /*
+     * Publishing this account's trading.
+     *
+     * Its own field rather than part of the profile blob, because it decides
+     * whether a stranger can see what somebody owns and what they have made.
+     * Off unless explicitly set true — a missing value must never be read as
+     * consent.
+     */
+    /*
+     * Applied outside `patch`, and counted anyway.
+     *
+     * This used to write the row and then fall through to the "nothing to
+     * update" refusal below, because the refusal counted only the columns in
+     * `patch` and this one is not there. The client saw a failure, snapped
+     * the switch back, and never refetched — so somebody turning their
+     * trading on watched it turn itself off, while the database had in fact
+     * said yes. Anything applied here has to be counted here.
+     */
+    let touched = false;
+    if (body.shareActivity !== undefined) {
+      await sql`update capx.users set share_activity = ${body.shareActivity === true} where id = ${user.id}`;
+      touched = true;
     }
 
     if (body.name !== undefined) patch.name = String(body.name ?? "").trim().slice(0, 80) || null;
@@ -86,7 +151,7 @@ export async function PATCH(req: Request) {
       patch.avatar = avatar;
     }
 
-    if (Object.keys(patch).length === 0) return bad("Nothing to update.");
+    if (Object.keys(patch).length === 0 && !touched) return bad("Nothing to update.");
 
     for (const [column, value] of Object.entries(patch)) {
       // Column names come from the fixed set above, never from the request.

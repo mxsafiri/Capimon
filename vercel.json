@@ -1,12 +1,21 @@
 {
   "crons": [
     {
-      "path": "/api/ntzs/settle",
-      "schedule": "*/5 * * * *"
+      "path": "/api/cron/deposits",
+      "schedule": "*/10 * * * *"
     },
     {
-      "path": "/api/oracle/sync",
-      "schedule": "0 6 * * *"
+      "path": "/api/ntzs/settle",
+      "schedule": "*/30 * * * *"
+    },
+    {
+      "path": "/api/cron/tick",
+      "schedule": "0 5,6,15 * * *"
+    },
+    {
+      "path": "/api/cron/dse-anchor",
+      "schedule": "10 0 * * *"
     }
-  ]
+  ],
+  "ignoreCommand": "bash scripts/should-build.sh"
 }

@@ -3,13 +3,21 @@ import { formatUnits } from "viem";
 import { ASSETS, type AssetMeta } from "./assets";
 import { aggregatorAbi, b20Abi } from "./abis";
 import { publicClient } from "./chain";
+import { sharePrice } from "./sharePricing";
 
 export type Candle = { t: number; p: number; round: string };
 
 export type Market = AssetMeta & {
   /** Issuer artwork, decoded from the B20 contractURI (ERC-7572). */
   logo: string | null;
+  /**
+   * Dollars for one *share*, which is what the ledger and every order count.
+   *
+   * Not the feed's figure: the feed is total-return and prices one token,
+   * multiplier included. Zero when either could not be read.
+   */
   price: number;
+  /** The feed's own figure for one token, unconverted. */
   priceRaw: string;
   feedDecimals: number;
   updatedAt: number;
@@ -56,31 +64,69 @@ async function history(feed: `0x${string}`, latestRound: bigint, count: number):
 /**
  * contractURI is effectively static, so logos are fetched once and kept for the
  * life of the server process rather than on every market poll.
+ *
+ * It is read on-chain and then followed, because the token itself is the only
+ * thing that can say where its own metadata lives. What it points at changed:
+ * it used to be a `data:` URI with the JSON inlined in base64, and it is now
+ * an https endpoint. Only the base64 form was handled, so every logo silently
+ * became null and the whole US board fell back to two-letter initials — a
+ * failure that looks like a design choice rather than a parse that stopped
+ * matching.
+ *
+ * Both forms are read now. A URL that cannot be fetched still yields null and
+ * still falls back to initials, which is the right outcome for a missing logo
+ * and the wrong one to arrive at by accident.
  */
+const LOGO_FETCH_TIMEOUT_MS = 4_000;
+
+async function imageFromUri(uri: string): Promise<string | null> {
+  try {
+    if (uri.includes("base64,")) {
+      const b64 = uri.split("base64,")[1];
+      return b64 ? JSON.parse(Buffer.from(b64, "base64").toString("utf8")).image ?? null : null;
+    }
+    if (!/^https?:\/\//i.test(uri)) return null;
+
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), LOGO_FETCH_TIMEOUT_MS);
+    try {
+      const r = await fetch(uri, { signal: ctl.signal, cache: "force-cache" });
+      if (!r.ok) return null;
+      const j = await r.json() as { image?: string };
+      return typeof j.image === "string" && j.image ? j.image : null;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 const logoCache = new Map<string, string | null>();
 let logosInflight: Promise<void> | null = null;
 
 async function loadLogos() {
-  if (logoCache.size >= ASSETS.length) return;
+  /*
+   * Only a complete set counts as loaded.
+   *
+   * This compared the cache's size against the asset count, so a pass where
+   * every image fetch timed out still filled the map with nulls, reached the
+   * expected size, and was never retried — that instance served initials for
+   * the rest of its life. A null is a miss, and a miss is worth asking again.
+   */
+  if (ASSETS.every((a) => logoCache.get(a.symbol))) return;
   if (!logosInflight) {
     logosInflight = publicClient
       .multicall({
         contracts: ASSETS.map((a) => ({ address: a.token, abi: b20Abi, functionName: "contractURI" } as const)),
         allowFailure: true,
       })
-      .then((res) => {
-        res.forEach((r, i) => {
-          let image: string | null = null;
-          if (r.status === "success") {
-            try {
-              const b64 = (r.result as string).split("base64,")[1];
-              if (b64) image = JSON.parse(Buffer.from(b64, "base64").toString("utf8")).image ?? null;
-            } catch {
-              image = null;
-            }
-          }
-          logoCache.set(ASSETS[i].symbol, image);
-        });
+      .then(async (res) => {
+        /* Resolved together: one slow metadata endpoint should not hold up
+           twelve that answered. */
+        const images = await Promise.all(res.map((r) =>
+          r.status === "success" ? imageFromUri(String(r.result)) : Promise.resolve(null)));
+        images.forEach((image, i) => logoCache.set(ASSETS[i].symbol, image));
       })
       .catch(() => {
         /* fall back to initials */
@@ -143,8 +189,12 @@ export async function getMarkets(opts: { depth?: number } = {}): Promise<Market[
     const decimals = reads[s + 3].status === "success" ? Number(reads[s + 3].result) : 8;
     const multBig = reads[s + 4].status === "success" ? (reads[s + 4].result as bigint) : 10n ** 18n;
 
-    const price = Number(formatUnits(rd[1] < 0n ? 0n : rd[1], feedDecimals));
     const multiplier = Number(formatUnits(multBig, 18));
+    /* An unread multiplier is not a multiplier of one. After a split, assuming
+       one misprices the share by the whole split, so it is unpriced instead. */
+    const price = reads[s + 4].status === "success"
+      ? sharePrice(Number(formatUnits(rd[1] < 0n ? 0n : rd[1], feedDecimals)), multiplier)
+      : 0;
     const rawSupply = Number(formatUnits(rawSupplyBig, decimals));
     const supply = rawSupply * multiplier;
 
@@ -152,15 +202,34 @@ export async function getMarkets(opts: { depth?: number } = {}): Promise<Market[
       updatedAt: Number(rd[3]), decimals, multiplier, rawSupply, supply };
   });
 
+  /*
+   * Prices do not wait for pictures.
+   *
+   * `loadLogos` resolves a contractURI per asset and then fetches each
+   * metadata document from the issuer, with a four second timeout on every
+   * one. The cache is per-instance and serverless means many instances, so a
+   * cold one paid all of that before it could answer — and when the issuer
+   * was slow, the request either crawled or came back with nulls, which is
+   * the same symptom as having no logo at all.
+   *
+   * It is kicked off and not awaited now. The first caller on a cold instance
+   * gets correct prices and initials; the ones a moment later get the logos
+   * too. A picture arriving a second late is not a fault; a price arriving
+   * four seconds late is.
+   */
+  void loadLogos();
+
   const [hist] = await Promise.all([
     Promise.all(base.map((b) => (b.latestRound > 0n ? cachedHistory(b.meta.feed, b.latestRound, depth) : []))),
-    loadLogos(),
   ]);
 
   const now = Math.floor(Date.now() / 1000);
 
   return base.map((b, i) => {
-    const h = hist[i];
+    /* Restated in today's shares, like the price. A split raises the
+       multiplier and leaves the token's price alone, so dividing the whole
+       line by the current multiplier is the usual split adjustment. */
+    const h = hist[i].map((c) => ({ ...c, p: sharePrice(c.p, b.multiplier) }));
     // Reference point for the headline move: the last print at least 24h old,
     // or the oldest print we have if the feed is younger than that.
     const cutoff = now - 86_400;

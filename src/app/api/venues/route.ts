@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { publicCache } from "@/lib/httpCache";
 import { parseUnits, formatUnits } from "viem";
 import { ASSETS, USDC_BASE } from "@/lib/assets";
 import { getMarkets } from "@/lib/markets";
@@ -32,7 +33,7 @@ async function probe(): Promise<Venue[]> {
       try {
         const route = await getRoute(USDC_BASE, a.token, amountIn);
         if (route) {
-          const out = Number(formatUnits(BigInt(route.routeSummary.amountOut), m.decimals));
+          const out = Number(formatUnits(BigInt(route.routeSummary.amountOut), m.decimals)) * m.multiplier;
           const oracleOut = m.price > 0 ? PROBE_USDC / m.price : 0;
           const spread = oracleOut > 0 ? ((out - oracleOut) / oracleOut) * 100 : null;
           return { symbol: a.symbol, tradeable: true, venues: route.venues.map(venueLabel), spread };
@@ -69,7 +70,7 @@ export async function GET() {
     }
     return NextResponse.json(
       { ok: true, probeSize: PROBE_USDC, asOf: Math.floor(cache!.at / 1000), venues: cache!.data },
-      { headers: { "cache-control": "no-store" } },
+      { headers: publicCache(120) },
     );
   } catch (e) {
     return NextResponse.json({ ok: false, error: e instanceof Error ? e.message : "probe failed" }, { status: 502 });

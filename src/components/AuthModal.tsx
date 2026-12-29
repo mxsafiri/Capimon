@@ -2,10 +2,11 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
+import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "motion/react";
 import { useConnect } from "wagmi";
 import { base } from "wagmi/chains";
-import { WALLETS } from "@/lib/wallets";
+import { WALLETS, connectRoute, walletDeepLink } from "@/lib/wallets";
 import { useCapimonAccount } from "@/lib/useCapimonAccount";
 import { CoinbaseIcon, MetaMaskIcon, PhantomIcon } from "./icons/Wallets";
 import { Logo } from "./Logo";
@@ -15,7 +16,7 @@ import { useT } from "@/lib/i18n";
 
 const ICONS: Record<string, (p: { className?: string }) => React.ReactElement> = {
   coinbaseWalletSDK: CoinbaseIcon,
-  metaMask: MetaMaskIcon,
+  metaMaskSDK: MetaMaskIcon,
   phantom: PhantomIcon,
 };
 
@@ -28,7 +29,10 @@ const ICONS: Record<string, (p: { className?: string }) => React.ReactElement> =
  */
 export function AuthModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { t } = useT();
-  const { connectors, connect, isPending } = useConnect();
+  const router = useRouter();
+  const { connectors, connectAsync, isPending } = useConnect();
+  /** What went wrong with the last attempt, said out loud rather than swallowed. */
+  const [walletErr, setWalletErr] = useState<string | null>(null);
   const { enabled: custodialEnabled, refresh } = useCapimonAccount();
   const mounted = useSyncExternalStore(() => () => {}, () => true, () => false);
 
@@ -86,7 +90,19 @@ export function AuthModal({ open, onClose }: { open: boolean; onClose: () => voi
             {custodialEnabled && (
               <>
                 <div className="mt-5">
-                  <AccountForm mode={mode} onModeChange={setMode} compact onDone={async () => { await refresh(); onClose(); }} />
+                  {/*
+                    Signing in lands on the portfolio.
+                    Closing the modal onto whatever page the sign-in happened
+                    to start from leaves somebody who just authenticated
+                    looking at a marketing section. Their balance is the
+                    answer to why they signed in.
+                  */}
+                  <AccountForm
+                    mode={mode}
+                    onModeChange={setMode}
+                    compact
+                    onDone={async () => { await refresh(); onClose(); router.push("/portfolio"); }}
+                  />
                 </div>
 
                 <div className="my-5 flex items-center gap-3">
@@ -100,14 +116,46 @@ export function AuthModal({ open, onClose }: { open: boolean; onClose: () => voi
             <div className="grid grid-cols-3 gap-2">
               {WALLETS.map((w) => {
                 const connector = connectors.find((c) => c.id === w.id);
-                const Icon = ICONS[w.id];
+                const Icon = ICONS[w.id] ?? (() => <span aria-hidden />);
                 return (
                   <button
                     key={w.id}
-                    onClick={() => {
-                      if (connector) { connect({ connector, chainId: base.id }); onClose(); }
-                      else window.open(w.install, "_blank", "noreferrer");
-                    }}
+                    onClick={() => void (async () => {
+                      setWalletErr(null);
+                      /*
+                       * On a phone there is no extension to talk to, so the
+                       * wallet's own browser is opened at this page instead.
+                       * Tapping used to call a connector that could not find
+                       * its provider and fail with nothing shown.
+                       */
+                      const route = connectRoute(w.id);
+                      if (route === "install") { window.open(w.install, "_blank", "noreferrer"); return; }
+                      if (route === "deepLink") {
+                        const link = walletDeepLink(w.id, window.location.href);
+                        if (link) { window.location.href = link; return; }
+                      }
+                      /*
+                       * WalletConnect for a wallet with no SDK of its own.
+                       * It shows its own sheet, the wallet app opens to
+                       * approve, and the customer comes back here — rather
+                       * than this page being opened inside the wallet.
+                       */
+                      const chosen = route === "walletConnect"
+                        ? connectors.find((c) => c.id === "walletConnect") ?? connector
+                        : connector;
+                      if (!chosen) { window.open(w.install, "_blank", "noreferrer"); return; }
+                      try {
+                        // Awaited, so the modal stays until the wallet has
+                        // actually answered — closing first is why a failure
+                        // looked like nothing happening.
+                        await connectAsync({ connector: chosen, chainId: base.id });
+                        onClose();
+                      } catch (e) {
+                        setWalletErr(e instanceof Error
+                          ? (e as { shortMessage?: string }).shortMessage ?? e.message
+                          : "Could not connect");
+                      }
+                    })()}
                     disabled={isPending}
                     title={w.name}
                     className="flex flex-col items-center gap-2 rounded-2xl border hairline px-2 py-4 transition-colors hover:surface active:scale-95 disabled:opacity-60"
@@ -119,6 +167,9 @@ export function AuthModal({ open, onClose }: { open: boolean; onClose: () => voi
               })}
             </div>
 
+            {walletErr && (
+              <p className="mt-2 text-[11px] text-[var(--color-down)]">{walletErr}</p>
+            )}
             <p className="mt-3 text-[11px] leading-relaxed text-[var(--muted)]">
               A wallet keeps you in <span className="text-[var(--fg)]">self-custody</span>. CAPX
               holds nothing and you sign every transaction.

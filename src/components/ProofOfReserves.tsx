@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { pollWhileVisible } from "@/lib/usePoll";
 import { useT } from "@/lib/i18n";
 
 type Backing = {
@@ -12,6 +13,8 @@ type Backing = {
 type Security = {
   symbol: string; name: string; token_address: string | null;
   chain_id: number; status: string; backing: Backing;
+  /** "external": a token another issuer made, which CAPX buys and holds. */
+  kind?: "dse" | "external"; issuer?: string | null; buyOnly?: boolean; held?: number | null;
 };
 
 const dt = (s: string | null) =>
@@ -57,8 +60,8 @@ export function ProofOfReserves() {
         .then((j) => { if (alive && j.ok) setSecurities(j.securities ?? []); })
         .catch(() => { if (alive) setSecurities([]); });
     const first = setTimeout(load, 0);
-    const id = setInterval(load, 30_000);
-    return () => { alive = false; clearTimeout(first); clearInterval(id); };
+    const stop = pollWhileVisible(load, 30_000);
+    return () => { alive = false; clearTimeout(first); stop(); };
   }, []);
 
   return (
@@ -66,9 +69,7 @@ export function ProofOfReserves() {
       <div className="eyebrow">{t("Transparency")}</div>
       <h1 className="display mt-2 text-[clamp(1.8rem,5vw,3.2rem)]">{t("Every share, accounted for.")}</h1>
       <p className="mt-4 max-w-2xl text-[15px] leading-relaxed text-[var(--muted)]">
-        Each tokenised security here is backed one-for-one by shares held with a licensed
-        custodian. This page shows what is held, what has been issued against it, and when
-        custody was last confirmed. It updates on its own and needs no account.
+        {t("Each tokenised security here is backed one-for-one by shares held with a licensed custodian. This page shows what is held, what has been issued against it, and when custody was last confirmed. It updates on its own and needs no account.")}
       </p>
 
       {securities === null ? (
@@ -85,7 +86,9 @@ export function ProofOfReserves() {
             const b = s.backing;
             // Under-covered is the only state worth shouting about; a ratio
             // above 100% is a surplus, which is fine.
-            const under = b.ratioPct !== null && b.ratioPct < 100;
+            const under = s.kind === "external"
+              ? b.underlying < b.clientHeld
+              : b.ratioPct !== null && b.ratioPct < 100;
             return (
               <div
                 key={s.symbol}
@@ -107,11 +110,23 @@ export function ProofOfReserves() {
                     <p className="mt-1 break-words text-sm text-[var(--muted)]">{s.name}</p>
                   </div>
                   <div className="sm:text-right">
-                    <div className="eyebrow">Backing</div>
-                    <div className={`tnum text-3xl font-medium ${
+                    <div className="eyebrow">{s.kind === "external" ? t("Cover") : "Backing"}</div>
+                    {/*
+                      * An external listing is covered or it is not.
+                      *
+                      * Held divided by owed reads "1,144% backed" when CAPX
+                      * holds five tokens against half a token of claims,
+                      * which is noise. What a reader needs is whether every
+                      * claim is covered, and by how much if it is not.
+                      */}
+                    <div className={`text-3xl font-medium ${
                       under ? "text-[var(--color-down)]" : "text-[var(--color-up)]"
                     }`}>
-                      {b.ratioPct === null ? "—" : `${b.ratioPct.toFixed(2)}%`}
+                      {s.kind === "external"
+                        ? (b.underlying >= b.clientHeld
+                            ? t("Covered")
+                            : `${t("Short")} ${(b.clientHeld - b.underlying).toLocaleString()}`)
+                        : b.ratioPct === null ? "—" : <span className="tnum">{b.ratioPct.toFixed(2)}%</span>}
                     </div>
                   </div>
                 </div>
@@ -122,6 +137,35 @@ export function ProofOfReserves() {
                   * a figure failed to load. The last cell spans the row when
                   * there is nothing to pair it with.
                   */}
+                {/*
+                  * An external listing is backed by a balance, not a statement.
+                  *
+                  * There is no custodian attestation to show: CAPX bought the
+                  * issuer's token and holds it, so what matters is how much it
+                  * holds against what customers are owed — both readable on
+                  * Base by anyone.
+                  */}
+                {s.kind === "external" ? (
+                  <>
+                    <div className="mt-5 grid grid-cols-2 gap-px overflow-hidden rounded-2xl bg-[var(--border)] sm:grid-cols-3">
+                      <Cell label={t("Held by CAPX")} value={(s.held ?? b.underlying).toLocaleString()} />
+                      <Cell label={t("Held by customers")} value={b.clientHeld.toLocaleString()} />
+                      <Cell label={t("Available to buy")} value={Math.max(0, (s.held ?? 0) - b.clientHeld).toLocaleString()} />
+                    </div>
+                    <dl className="mt-4 grid min-w-0 gap-1.5 text-[13px] sm:grid-cols-2">
+                      <Row k={t("Token issued by")} v={s.issuer ?? "—"} />
+                      <Row k={t("Selling")} v={s.buyOnly ? t("Opens when the offer closes") : t("Open")} warn={s.buyOnly} />
+                      <Row
+                        k={t("Token")}
+                        v={s.token_address ? `${s.token_address.slice(0, 10)}…${s.token_address.slice(-6)}` : "—"}
+                      />
+                    </dl>
+                    <p className="mt-3 text-[11px] leading-relaxed text-[var(--muted)]">
+                      {t("CAPX buys this token and holds it. The balance above is read from Base, and customers' claims are recorded in CAPX's ledger.")}
+                    </p>
+                  </>
+                ) : (
+                  <>
                 <div className="mt-5 grid grid-cols-2 gap-px overflow-hidden rounded-2xl bg-[var(--border)] sm:grid-cols-3 lg:grid-cols-5 [&>*:last-child:nth-child(odd)]:col-span-2 sm:[&>*:last-child:nth-child(odd)]:col-span-1">
                   <Cell label={t("Underlying shares")} value={b.underlying.toLocaleString()} />
                   <Cell label={t("Locked in custody")} value={b.locked.toLocaleString()} />
@@ -134,18 +178,20 @@ export function ProofOfReserves() {
                 </div>
 
                 <dl className="mt-4 grid min-w-0 gap-1.5 text-[13px] sm:grid-cols-2">
-                  <Row k="Custodian" v={b.custodian ?? "Not yet attested"} />
-                  <Row k="Last verified" v={dt(b.lastVerified)} />
+                  <Row k={t("Custodian")} v={b.custodian ?? t("Not yet attested")} />
+                  <Row k={t("Last verified")} v={dt(b.lastVerified)} />
                   <Row
-                    k="Attestation expires"
-                    v={b.fresh ? dt(b.expiresAt) : "Expired. Issuance is halted"}
+                    k={t("Attestation expires")}
+                    v={b.fresh ? dt(b.expiresAt) : t("Expired. Issuance is halted")}
                     warn={!b.fresh}
                   />
                   <Row
                     k="Token"
-                    v={s.token_address ? `${s.token_address.slice(0, 10)}…${s.token_address.slice(-6)}` : "Not deployed"}
+                    v={s.token_address ? `${s.token_address.slice(0, 10)}…${s.token_address.slice(-6)}` : t("Not deployed")}
                   />
                 </dl>
+                  </>
+                )}
 
                 {under && (
                   <p className="mt-4 rounded-2xl border border-[var(--color-down)]/40 p-3 text-xs leading-relaxed text-[var(--color-down)]">

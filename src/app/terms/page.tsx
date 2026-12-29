@@ -58,7 +58,7 @@ const SECTIONS: Section[] = [
   {
     h: "Fees",
     p: [
-      "CAPX charges 1% on the cash side of each trade, shown on the ticket before you confirm. There is no separate custody or account fee.",
+      "CAPX charges 2.5% on the cash side of each trade, shown on the ticket before you confirm. Of that, 1% goes to the licensed broker that holds the shares and 1.5% to CAPX. There is no separate custody or account fee.",
       "Network fees on the blockchain are paid by CAPX for custodial accounts. If you connect your own wallet, you pay your own network fees.",
       "We will tell you before a fee changes. A change never applies to a trade already placed.",
     ],
@@ -72,10 +72,19 @@ const SECTIONS: Section[] = [
     ],
   },
   {
+    h: "What your holding carries, and what it does not",
+    p: [
+      "A holding in a CAPX account is a representation, on the blockchain, of the underlying share. The share itself is held by a custodian or a special purpose vehicle, and the register at the exchange shows that entity rather than you. What you hold is exposure to its price, not registered shareholding.",
+      "For Tanzanian securities, no dividends are passed through to your account and no voting or other governance rights attach to your holding. Where a dividend is paid on shares held in custody against CAPX tokens, it is received by the custodian and is not distributed to accounts. Your return, if any, comes from the price of the share.",
+      "For US shares, the token is issued by a third party against shares held by its own custodian or special purpose vehicle, and dividends are carried through: they are reflected by an on-chain multiplier applied to the token rather than paid to you as cash, so the value reaches you without a payment arriving in your account. That is how those tokens work; it is not something CAPX decides. No voting rights attach there either.",
+      "Neither kind of holding carries a right to attend a general meeting, to vote, to receive shareholder communications, or to be entered on the issuer's register. If those rights matter to you, buy the share itself through a licensed broker instead.",
+    ],
+  },
+  {
     h: "Risks you are accepting",
     p: [
       "The value of shares can fall as well as rise, and you may get back less than you put in. Past performance tells you nothing about future returns.",
-      "A tokenised share is not permanently one share. Splits and dividends adjust an on-chain multiplier rather than your balance.",
+      "A tokenised US share is not permanently one share. Splits and dividends adjust an on-chain multiplier rather than your balance.",
       "This platform depends on things outside our control: the Base blockchain, the nTZS stablecoin, mobile money operators, the Dar es Salaam Stock Exchange's data, and price oracles. Any of them failing can delay or prevent a trade, a deposit or a withdrawal.",
       "Smart contracts can contain defects even when audited. The regulatory position of tokenised securities in Tanzania is still developing and may change in ways that affect this service.",
       "For a custodial account, you are exposed to CAPX as a counterparty. If CAPX became insolvent you would be a creditor, and the published backing is what you would be claiming against.",

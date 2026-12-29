@@ -1,13 +1,15 @@
 import "server-only";
-import { createWalletClient, http, formatUnits, parseUnits, maxUint256 } from "viem";
+import { concat, createWalletClient, encodeFunctionData, formatUnits, keccak256, parseUnits, maxUint256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
-import { publicClient } from "./chain";
+import { publicClient, sendTransport } from "./chain";
 import { b20Abi } from "./abis";
 import { ASSETS, USDC_BASE, BY_SYMBOL } from "./assets";
 import { getRoute, buildRoute } from "./aggregator";
-import { feeParams } from "./fees";
+import { feeParams, FEE_BPS, feeEnabled } from "./fees";
+import { BUILDER_SUFFIX } from "./builderCode";
 import { getMarkets } from "./markets";
+import { impactPct, sharesToRaw, withGasMargin } from "./sharePricing";
 import type { Log } from "viem";
 
 /** keccak256("Transfer(address,address,uint256)") */
@@ -44,14 +46,17 @@ async function swapWithRetry(
   quote: () => Promise<Awaited<ReturnType<typeof getRoute>>>,
   sender: `0x${string}`,
   baseSlippage: number,
+  tracker?: SendTracker,
 ) {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const route = attempt === 0 ? await quote() : await quote().catch(() => null);
     if (!route) break;
     try {
-      return await sendSwap(route, sender, Math.min(baseSlippage + attempt * 200, 900));
+      return await sendSwap(route, sender, Math.min(baseSlippage + attempt * 200, 900), tracker);
     } catch (e) {
+      /* It may yet land. Another attempt would be a second trade. */
+      if (e instanceof UnconfirmedTrade) throw e;
       lastError = e;
       // Anything that is not a price failure will not improve on a retry.
       if (!isStaleQuote(e)) throw e;
@@ -96,8 +101,11 @@ async function signedSend<T>(send: (nonce: number) => Promise<T>): Promise<T> {
     try {
       return await send(await reserveNonce(account.address));
     } catch (e) {
+      /* Resync from the chain rather than from our own count, whatever went
+         wrong: a nonce reserved and never used would leave a gap that every
+         later transaction waits behind. */
+      lastNonce = -1;
       if (!isNonceError(e)) throw e;
-      lastNonce = -1; // resync from the chain rather than from our own count
       return await send(await reserveNonce(account.address));
     }
   });
@@ -106,23 +114,157 @@ async function signedSend<T>(send: (nonce: number) => Promise<T>): Promise<T> {
   return run;
 }
 
+/**
+ * Told about a send as it happens, so the row it belongs to always knows the hash.
+ *
+ * `sent` runs after signing and before broadcasting, and must finish first: a
+ * transaction nobody wrote down is one nobody can settle. If it throws, nothing
+ * is sent. `reverted` says the last
+ * hash is known to have done nothing.
+ */
+export type SendTracker = {
+  sent: (hash: `0x${string}`, nonce: number) => Promise<void>;
+  reverted: (hash: `0x${string}`) => void;
+};
+
+/** A swap that was sent and whose outcome could not be read. Not a failure. */
+export class UnconfirmedTrade extends Error {
+  constructor(public readonly txHash: `0x${string}`) {
+    super(`Swap ${txHash} was sent and has not been confirmed yet.`);
+  }
+}
+
+/**
+ * Waits for a receipt, treating "not found" as "not yet".
+ *
+ * Reads fan out across public nodes that lag each other. viem's own wait can
+ * see the block on one node, ask another for the receipt and throw when that
+ * one is behind, which is how a completed sale was recorded as a failed one.
+ * Null means time ran out, and nothing more.
+ */
+export async function receiptFor(hash: `0x${string}`, timeoutMs = 60_000, everyMs = 1_000) {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const receipt = await publicClient.getTransactionReceipt({ hash }).catch(() => null);
+    if (receipt) return receipt;
+    if (Date.now() >= until) {
+      /* If it was dropped, our own count is now one ahead of the chain's, and
+         every later send would wait behind the gap. */
+      if (timeoutMs) lastNonce = -1;
+      return null;
+    }
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+}
+
+/** Refusals that mean the node did not take this transaction. */
+const notAccepted = (e: unknown) =>
+  /underpriced|insufficient funds|intrinsic gas|fee cap/i.test(e instanceof Error ? e.message : String(e));
+
+const nonceTooLow = (e: unknown) =>
+  /nonce too low|nonce is too low/i.test(e instanceof Error ? e.message : String(e));
+
+/**
+ * Whether a transaction the node called "nonce too low" is really dead.
+ *
+ * That answer has two meanings: another transaction used the number, or this
+ * one already did. Only the first makes it safe to send again. So the account
+ * must be seen past the nonce while the receipt is still missing, three times
+ * running, because one node can be ahead of another. Anything less counts as
+ * possibly sent.
+ */
+async function overtaken(hash: `0x${string}`, nonce: number, address: `0x${string}`) {
+  let agreed = 0;
+  for (let i = 0; i < 10; i++) {
+    /* The count first: a node that has seen past the nonce has the receipt. */
+    const used = await publicClient.getTransactionCount({ address, blockTag: "latest" }).catch(() => 0);
+    if (await receiptFor(hash, 0)) return false;
+    agreed = used > nonce ? agreed + 1 : 0;
+    if (agreed >= 3) return true;
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+  return false;
+}
+
+/**
+ * Signs one transaction, then sends it. The only way anything leaves this key.
+ *
+ * Signed first, so the hash exists before the transaction does. A send that
+ * times out may still have been accepted. Without the hash, all that can be
+ * done is send again, and with a fresh nonce that is a second sale, or a second
+ * payment to the same wallet. With it, an unclear answer is waited on instead.
+ *
+ * With a tracker, an unclear answer returns the hash, which the caller has
+ * already saved and must resolve. Without one, it throws unless the transaction
+ * is seen on chain, because that caller has nowhere to keep a maybe.
+ */
+async function broadcast(
+  tx: { to: `0x${string}`; data: `0x${string}`; value?: bigint },
+  /* Estimated by the caller, whose estimate knows how to read a refusal, and
+     given room here. See withGasMargin for why the bare estimate is not enough. */
+  estimate: bigint,
+  tracker?: SendTracker,
+): Promise<`0x${string}`> {
+  const { wallet, account } = signer();
+  const gas = withGasMargin(estimate);
+  const fees = await publicClient.estimateFeesPerGas();
+  const value = tx.value ?? 0n;
+
+  /* Asked before signing, so an empty gas tank is a plain refusal rather than
+     a transaction whose fate has to be worked out afterwards. */
+  const eth = await publicClient.getBalance({ address: account.address });
+  if (eth < value + gas * fees.maxFeePerGas) {
+    throw new Error("The treasury has insufficient funds for gas on Base. It needs an ETH top-up.");
+  }
+
+  return signedSend(async (nonce) => {
+    const raw = await account.signTransaction({
+      to: tx.to, data: tx.data, value, gas, nonce, chainId: base.id, type: "eip1559",
+      maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+    });
+    const hash = keccak256(raw);
+    await tracker?.sent(hash, nonce);
+    try {
+      await wallet.sendRawTransaction({ serializedTransaction: raw });
+    } catch (e) {
+      const dead = nonceTooLow(e) ? await overtaken(hash, nonce, account.address)
+        : notAccepted(e) ? !(await receiptFor(hash, 6_000))
+        : false;
+      if (dead) {
+        tracker?.reverted(hash);
+        throw e;
+      }
+      if (!tracker && !(await receiptFor(hash, 10_000))) throw e;
+    }
+    return hash;
+  });
+}
+
+/** Added by hand, because transactions are signed by hand. */
+const attributed = (data: `0x${string}`) => BUILDER_SUFFIX ? concat([data, BUILDER_SUFFIX]) : data;
+
+/** A swap must never be sent twice, so it is tracked even when nobody asks. */
+const untracked: SendTracker = { sent: async () => {}, reverted: () => {} };
+
 /** Builds and sends one swap, waiting for it to mine. */
 async function sendSwap(
   route: Awaited<ReturnType<typeof getRoute>>,
   sender: `0x${string}`,
   slippageBps: number,
+  tracker: SendTracker = untracked,
 ) {
-  const { wallet } = signer();
   const built = await buildRoute(route!, sender, slippageBps);
-  const txHash = await signedSend((nonce) => wallet.sendTransaction({
+  const tx = {
     to: built.routerAddress,
-    data: built.data,
+    data: attributed(built.data),
     value: BigInt(built.transactionValue || 0),
-    nonce,
-  }));
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+  };
+  const txHash = await broadcast(tx, await publicClient.estimateGas({ account: sender, ...tx }), tracker);
+
+  const receipt = await receiptFor(txHash);
+  if (!receipt) throw new UnconfirmedTrade(txHash);
   /*
-   * A raw sendTransaction is only gas-estimated, not simulated at mine time, so
+   * A raw transaction is only gas-estimated, not simulated at mine time, so
    * a swap can pass estimation and still revert when the pool moves before it
    * lands. That arrives as a confirmed receipt with status "reverted" and no
    * transfer logs — which surfaced as "trade confirmed but no transfer found",
@@ -130,6 +272,7 @@ async function sendSwap(
    * and let the stale-quote retry treat it as the race it is.
    */
   if (receipt.status !== "success") {
+    tracker.reverted(txHash);
     throw new Error(
       `Swap ${txHash} reverted on-chain — usually the pool moving between pricing and mining.`,
     );
@@ -148,12 +291,20 @@ async function sendSwap(
  * from the same node that confirmed the tx, so there is nothing to lag behind.
  */
 function incomingTransfer(logs: Log[], token: `0x${string}`, to: `0x${string}`): bigint {
-  const want = to.toLowerCase().slice(2).padStart(64, "0");
+  return transferred(logs, token, to, "in");
+}
+
+/** Total of `token` moved into or out of `who` in one transaction's logs. */
+export function transferred(
+  logs: readonly Pick<Log, "address" | "topics" | "data">[],
+  token: `0x${string}`, who: `0x${string}`, way: "in" | "out",
+): bigint {
+  const want = `0x${who.toLowerCase().slice(2).padStart(64, "0")}`;
   let sum = 0n;
   for (const log of logs) {
     if (log.address.toLowerCase() !== token.toLowerCase()) continue;
     if (log.topics[0] !== TRANSFER_TOPIC) continue;
-    if ((log.topics[2] ?? "").toLowerCase() !== "0x" + want) continue;
+    if ((log.topics[way === "in" ? 2 : 1] ?? "").toLowerCase() !== want) continue;
     sum += BigInt(log.data);
   }
   return sum;
@@ -195,7 +346,7 @@ const UNUSABLE_IMPACT = 15;
 /** Sweep a little more than the order needs, so small buys stop sweeping every time. */
 const SWEEP_HEADROOM = 1.25;
 
-function signer() {
+export function signer() {
   if (!treasuryConfigured) throw new Error("TREASURY_PRIVATE_KEY is not configured");
   const account = privateKeyToAccount(NORMALISED as `0x${string}`);
   return {
@@ -203,7 +354,31 @@ function signer() {
     wallet: createWalletClient({
       account,
       chain: base,
-      transport: http(process.env.BASE_RPC_URL ?? "https://mainnet.base.org"),
+      /*
+       * The same fallback the reader uses, which this did not have.
+       *
+       * Sending went to a single public endpoint with no retry while every
+       * read fanned out across five with one — so a rate limit on
+       * mainnet.base.org, which is a thing that simply happens on a free
+       * endpoint, failed the transaction outright. A daily anchor lost that
+       * way is a day DSE cannot verify.
+       *
+       * Retrying a send is safe here in a way it is not elsewhere: the
+       * transaction is already signed against a fixed nonce, so a resend is
+       * byte-identical and the network treats it as the same transaction.
+       * The worst case is that it was already accepted and the duplicate is
+       * ignored.
+       */
+      transport: sendTransport(),
+      /*
+       * Appended to every transaction this wallet signs — swaps, approvals,
+       * transfers — so CAPX's onchain volume is attributed on Base.
+       *
+       * Set on the client rather than per call, because the one that gets
+       * forgotten is the call somebody adds later. Contracts ignore the
+       * suffix; it costs about 448 gas.
+       */
+      ...(BUILDER_SUFFIX ? { dataSuffix: BUILDER_SUFFIX } : {}),
     }),
   };
 }
@@ -220,26 +395,54 @@ export async function treasuryWrite(args: {
   abi: readonly unknown[];
   functionName: string;
   args: readonly unknown[];
+  /** For a payment that must not be made twice. See `broadcast`. */
+  tracker?: SendTracker;
 }): Promise<`0x${string}`> {
-  const { wallet } = signer();
-  return signedSend((nonce) =>
-    wallet.writeContract({
-      address: args.address,
-      // viem's generics want a literal ABI; this one is chosen by the caller.
-      abi: args.abi as never,
-      functionName: args.functionName as never,
-      args: args.args as never,
-      nonce,
-    }),
-  ) as Promise<`0x${string}`>;
+  const { account } = signer();
+  const call = { address: args.address, abi: args.abi as never,
+    functionName: args.functionName as never, args: args.args as never };
+  /* Through the contract estimator, which can name a refusal the raw one cannot. */
+  const estimate = await publicClient.estimateContractGas({ account, ...call } as never);
+  return broadcast({ to: args.address, data: attributed(encodeFunctionData(call as never)) }, estimate, args.tracker);
+}
+
+/**
+ * One raw transaction from the treasury, queued behind every other.
+ *
+ * Separate from `treasuryWrite` because not everything the desk sends is a
+ * contract call. An anchor is a payload and nothing else — no contract to
+ * deploy, no ABI to keep in step with, no function that could be changed
+ * later — and the cheapest permanent home for a payload on Base is the
+ * calldata of a transaction the treasury sends to itself.
+ *
+ * Shares the nonce queue, because a second signer on this key is how the
+ * "nonce too low" failures on customer orders happened.
+ */
+export async function treasurySend(args: {
+  to?: `0x${string}`;
+  data: `0x${string}`;
+  value?: bigint;
+}): Promise<`0x${string}`> {
+  const { account } = signer();
+  /*
+   * No builder suffix on this one, deliberately.
+   *
+   * It goes on every other transaction, which is right for a swap and wrong
+   * here: when the calldata *is* the record, somebody checking it has to be
+   * able to say the payload is the whole of it, not the whole of it minus four
+   * bytes nobody warned them about. Attribution on one transaction a day is
+   * not worth that sentence in the spec.
+   */
+  const tx = { to: args.to ?? account.address, data: args.data, value: args.value ?? 0n };
+  return broadcast(tx, await publicClient.estimateGas({ account, ...tx }));
 }
 
 export function treasuryAddress(): `0x${string}` | null {
   return treasuryConfigured ? signer().account.address : null;
 }
 
-async function ensureAllowance(token: `0x${string}`, spender: `0x${string}`, needed: bigint) {
-  const { account, wallet } = signer();
+export async function ensureAllowance(token: `0x${string}`, spender: `0x${string}`, needed: bigint) {
+  const { account } = signer();
   const read = async () =>
     (await publicClient.readContract({
       address: token, abi: b20Abi, functionName: "allowance", args: [account.address, spender],
@@ -248,10 +451,11 @@ async function ensureAllowance(token: `0x${string}`, spender: `0x${string}`, nee
   let allowance = await read();
   if (allowance >= needed) return null;
 
-  const hash = await signedSend((nonce) => wallet.writeContract({
-    address: token, abi: b20Abi, functionName: "approve", args: [spender, maxUint256], nonce,
-  }));
-  const receipt = await publicClient.waitForTransactionReceipt({ hash });
+  const hash = await treasuryWrite({
+    address: token, abi: b20Abi, functionName: "approve", args: [spender, maxUint256],
+  });
+  const receipt = await receiptFor(hash);
+  if (!receipt) throw new Error(`Approval ${hash} is not confirmed yet. Nothing was traded; try again in a moment.`);
   if (receipt.status !== "success") {
     throw new Error(`Approval ${hash} for ${token} reverted — not trading against a failed allowance.`);
   }
@@ -280,14 +484,40 @@ export type Execution = {
   price: number;
   venues: string[];
   impact: number;
+  /**
+   * The platform fee, in USDC, reconstructed rather than read.
+   *
+   * On a US trade the fee is a parameter on the aggregator route: the router
+   * pays the receiver inside the swap the treasury signs. Nothing hands it
+   * back, so it was never recorded anywhere and the receipt showed no fee at
+   * all — for a charge the customer had definitely paid.
+   *
+   * It is exact from what is already in hand, because each side knows which
+   * leg was charged. A buy is charged on the way in, so the fee is a share of
+   * the dollars sent. A sell is charged on the way out, so what arrived is
+   * already net and the fee is the part that did not.
+   */
+  fee: number;
 };
+
+/** The fee taken on the dollars sent into a buy. */
+export const buyFee = (grossUsdc: number) =>
+  feeEnabled ? Math.round(grossUsdc * FEE_BPS / 10_000 * 1e6) / 1e6 : 0;
+
+/** The fee already deducted from what a sell delivered. */
+export const sellFee = (netUsdc: number) =>
+  feeEnabled && FEE_BPS < 10_000
+    ? Math.round((netUsdc * FEE_BPS / (10_000 - FEE_BPS)) * 1e6) / 1e6
+    : 0;
 
 /**
  * Buys shares into the treasury on a user's behalf and reports exactly what
  * filled. The caller credits the ledger from these numbers — never from the
  * quote, because the fill is what actually happened.
  */
-export async function executeBuy(symbol: string, usdcAmount: number): Promise<Execution> {
+export async function executeBuy(
+  symbol: string, usdcAmount: number, tracker?: SendTracker,
+): Promise<Execution> {
   const asset = BY_SYMBOL[symbol.toLowerCase()];
   if (!asset) throw new Error(`unknown asset ${symbol}`);
   const { account } = signer();
@@ -303,9 +533,11 @@ export async function executeBuy(symbol: string, usdcAmount: number): Promise<Ex
   const route = await getRoute(USDC_BASE, asset.token, amountIn, feeParams("buy"));
   if (!route) throw new Error("no route available for this asset");
 
-  const expectedQty = usdcAmount / market.price;
-  const qtyOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), market.decimals));
-  const impact = expectedQty > 0 ? ((qtyOut - expectedQty) / expectedQty) * 100 : 0;
+  /* Shares on both sides: the route answers in tokens, the mark is per share. */
+  const qtyOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), market.decimals))
+    * market.multiplier;
+  const impact = impactPct(qtyOut, usdcAmount / market.price);
+  if (impact === null) throw new Error(`no price is available for ${asset.symbol} — refusing to trade`);
   if (Math.abs(impact) >= UNUSABLE_IMPACT) {
     throw new Error(`route is ${impact.toFixed(1)}% from the oracle mark — refusing to trade`);
   }
@@ -318,6 +550,7 @@ export async function executeBuy(symbol: string, usdcAmount: number): Promise<Ex
     () => getRoute(USDC_BASE, asset.token, amountIn, feeParams("buy")),
     account.address,
     slippageFor(usdcAmount),
+    tracker,
   );
 
   // Credit what actually arrived, read from the trade's own Transfer logs. A
@@ -333,25 +566,29 @@ export async function executeBuy(symbol: string, usdcAmount: number): Promise<Ex
   }
 
   return { txHash, qty, usdc: usdcAmount, price: qty > 0 ? usdcAmount / qty : 0,
-    venues: route.venues, impact };
+    venues: route.venues, impact, fee: buyFee(usdcAmount) };
 }
 
 /** Sells a user's shares back to USDC. Mirror of the buy path. */
-export async function executeSell(symbol: string, qty: number): Promise<Execution> {
+export async function executeSell(
+  symbol: string, qty: number, tracker?: SendTracker,
+): Promise<Execution> {
   const asset = BY_SYMBOL[symbol.toLowerCase()];
   if (!asset) throw new Error(`unknown asset ${symbol}`);
   const { account } = signer();
 
   const markets = await getMarkets({ depth: 2 });
   const market = markets.find((m) => m.symbol === asset.symbol)!;
-  const amountIn = parseUnits((qty / market.multiplier).toFixed(market.decimals), market.decimals);
+  const amountIn = sharesToRaw(qty, market.multiplier, market.decimals);
+  if (amountIn <= 0n) throw new Error(`${qty} ${asset.symbol} is too small to sell`);
 
   const route = await getRoute(asset.token, USDC_BASE, amountIn, feeParams("sell"));
   if (!route) throw new Error("no route available for this asset");
 
   const expectedUsdc = qty * market.price;
   const usdcOut = Number(formatUnits(BigInt(route.routeSummary.amountOut), 6));
-  const impact = expectedUsdc > 0 ? ((usdcOut - expectedUsdc) / expectedUsdc) * 100 : 0;
+  const impact = impactPct(usdcOut, expectedUsdc);
+  if (impact === null) throw new Error(`no price is available for ${asset.symbol} — refusing to trade`);
   if (Math.abs(impact) >= UNUSABLE_IMPACT) {
     throw new Error(`route is ${impact.toFixed(1)}% from the oracle mark — refusing to trade`);
   }
@@ -362,6 +599,7 @@ export async function executeSell(symbol: string, qty: number): Promise<Executio
     () => getRoute(asset.token, USDC_BASE, amountIn, feeParams("sell")),
     account.address,
     slippageFor(expectedUsdc),
+    tracker,
   );
 
   // Proceeds read from the trade's own Transfer logs, not a post-trade
@@ -374,11 +612,19 @@ export async function executeSell(symbol: string, qty: number): Promise<Executio
     );
   }
 
-  return { txHash, qty, usdc, price: qty > 0 ? usdc / qty : 0, venues: route.venues, impact };
+  return { txHash, qty, usdc, price: qty > 0 ? usdc / qty : 0, venues: route.venues, impact,
+    fee: sellFee(usdc) };
 }
 
-/** What the treasury actually holds onchain, for the solvency comparison. */
-export async function treasuryHoldings() {
+/**
+ * What the treasury actually holds onchain, for the solvency comparison.
+ *
+ * `prices: true` also values it. That costs an oracle read per local security
+ * and one rate lookup, which is worth paying on the desk and not worth paying
+ * on a public list that only needs quantities — so it is asked for rather
+ * than assumed, and the value fields are null when it was not.
+ */
+export async function treasuryHoldings(opts: { prices?: boolean } = {}) {
   const address = treasuryAddress();
   if (!address) return null;
 
@@ -393,10 +639,31 @@ export async function treasuryHoldings() {
   ]);
 
   const markets = await getMarkets({ depth: 2 });
+
+  /*
+   * A balance that could not be read is not a balance of zero.
+   *
+   * `allowFailure` turns a failed multicall entry into a zero, and the filter
+   * below then drops it entirely — so a reader downstream cannot tell "we
+   * hold none of this" from "the node did not answer". It showed up as a
+   * partner being told METAc was uncovered while CAPX's own solvency page,
+   * reading the same two numbers, said it was covered.
+   *
+   * The names are carried out so callers can say "unknown" where they would
+   * otherwise say "no".
+   */
+  const unreadable = ASSETS
+    .filter((_, i) => shares[i].status !== "success")
+    .map((a) => a.symbol);
+
   const holdings = ASSETS.map((a, i) => {
     const m = markets.find((x) => x.symbol === a.symbol)!;
     const raw = shares[i].status === "success" ? (shares[i].result as bigint) : 0n;
-    return { asset: a.symbol, qty: Number(formatUnits(raw, m.decimals)) };
+    const qty = Number(formatUnits(raw, m.decimals));
+    // A US mark is already in hand from `getMarkets` above, so it costs
+    // nothing; it is still withheld unless asked for, so every holding in
+    // this list is priced on the same terms.
+    return { asset: a.symbol, qty, valueUsd: opts.prices ? qty * m.price : null as number | null };
   }).filter((h) => h.qty > 0);
 
   /*
@@ -413,20 +680,83 @@ export async function treasuryHoldings() {
   // to count here the moment its first tokens are minted.
   const { dseSecurities } = await import("./dseSecurities");
   const dse = await dseSecurities().catch(() => []);
+  /*
+   * Shilling marks for the local shares, and the rate to price them in
+   * dollars. Both are best-effort: a share whose oracle or rate is unreachable
+   * is reported at its true quantity and a zero value, never dropped, because
+   * the quantity is the thing custody is judged on and a missing price is not
+   * a missing holding.
+   */
+  const { readOraclePrice } = await import("./oracle");
+  const { getSwapRate, ntzsConfigured } = await import("./ntzs");
+  const usdPerTzs = opts.prices && ntzsConfigured && dse.length
+    ? await getSwapRate("NTZS", "USDC", 100_000)
+        .then((r) => { const out = Number(r.expectedOutput ?? 0); return out > 0 ? out / 100_000 : 0; })
+        .catch(() => 0)
+    : 0;
+
   await Promise.all(dse.map(async (sec) => {
     try {
       const raw = await publicClient.readContract({
         address: sec.token, abi: b20Abi, functionName: "balanceOf", args: [address],
       });
       const qty = Number(formatUnits(raw as bigint, sec.decimals));
-      if (qty > 0) holdings.push({ asset: sec.symbol, qty });
+      if (qty <= 0) return;
+      const tzs = opts.prices
+        ? await readOraclePrice(sec.symbol).then((p) => p?.price ?? 0).catch(() => 0)
+        : 0;
+      holdings.push({ asset: sec.symbol, qty, valueUsd: opts.prices ? qty * tzs * usdPerTzs : null });
     } catch {
       // A token that cannot be read is omitted rather than reported as zero:
       // zero is a claim about the balance, and an unreadable one is not.
     }
   }));
 
-  return { address, usdc: Number(formatUnits(usdc as bigint, 6)), holdings };
+  /*
+   * What the whole address is worth, not just its loose change.
+   *
+   * `usdc` alone was being read as the treasury's value, which made a wallet
+   * holding eleven dollars of shares and a few cents of USDC look like it
+   * held a few cents — the shares were listed beside it as bare quantities,
+   * with no price to add up. Both are reported now, and so is their sum,
+   * which is the number a block explorer shows for the same address.
+   */
+  const onChainUsdc = Number(formatUnits(usdc as bigint, 6));
+
+  /*
+   * Dollars lent out are still dollars the treasury owns.
+   *
+   * Idle USDC may be supplied to Aave, which moves it off this address. It is
+   * withdrawable on demand and backs client balances exactly as it did before,
+   * so leaving it out would report a shortfall against a book that never
+   * changed — solvency would call a fully backed position short the moment
+   * the float started earning.
+   *
+   * An unreadable position is reported as zero here and the caller is told so
+   * by `usdcSuppliedUnavailable`, because quietly adding nothing is how a real
+   * shortfall gets hidden behind an RPC error.
+   */
+  const { aavePosition } = await import("./aaveYield");
+  const lent = await aavePosition();
+  const usdcSupplied = lent?.supplied ?? 0;
+  const usdcHeld = onChainUsdc + usdcSupplied;
+
+  const sharesUsd = opts.prices
+    ? holdings.reduce((sum, h) => sum + (h.valueUsd ?? 0), 0)
+    : null;
+
+  return {
+    address,
+    usdc: usdcHeld,
+    usdcOnChain: onChainUsdc,
+    usdcSupplied,
+    usdcSuppliedUnavailable: lent === null,
+    /** Symbols whose on-chain balance could not be read on this pass. */
+    unreadable,
+    holdings,
+    sharesUsd,
+    totalUsd: sharesUsd === null ? null : usdcHeld + sharesUsd,
+  };
 }
 
 /* --------------------------------------------------------------- funding -- */
@@ -441,7 +771,7 @@ export async function treasuryHoldings() {
  * payout.
  */
 export async function sendUsdcToNtzs(usdc: number, ntzsAddress: `0x${string}`) {
-  const { account, wallet } = signer();
+  const { account } = signer();
   const amount = parseUnits(usdc.toFixed(6), 6);
 
   const balance = (await publicClient.readContract({
@@ -453,11 +783,107 @@ export async function sendUsdcToNtzs(usdc: number, ntzsAddress: `0x${string}`) {
     );
   }
 
-  const hash = await wallet.writeContract({
+  const hash = await treasuryWrite({
     address: USDC_BASE, abi: b20Abi, functionName: "transfer", args: [ntzsAddress, amount],
   });
-  await publicClient.waitForTransactionReceipt({ hash });
+  /* Not seen yet is not an error here: every caller goes on to watch for the
+     dollars arriving, and refuses if they do not. */
+  if ((await receiptFor(hash))?.status === "reverted") {
+    throw new Error(`Moving USDC to nTZS reverted (${hash}). Nothing was moved.`);
+  }
   return hash;
+}
+
+/**
+ * What the treasury could actually spend, asked before anything is spent.
+ *
+ * ensureTreasuryFunded answers the same question, but it answers it at the
+ * point of trading — which for a shilling order is after the shillings have
+ * already been converted. The swap is irreversible, so a customer whose order
+ * could never have been funded still ended up holding dollars they did not
+ * ask for, and every retry converted a little more. This is the same sum,
+ * available early enough to refuse instead.
+ *
+ * The ramp settlement float is deliberately excluded. It backs balances and
+ * no API can source a transfer out of it, so counting it would promise
+ * funding that nothing can deliver.
+ */
+export async function reachableUsdc(): Promise<
+  { onChain: number; sweepable: number; convertible: number; lent: number;
+    total: number } | null
+> {
+  const to = treasuryAddress();
+  if (!to) return null;
+  try {
+    const onChain = Number(formatUnits(
+      (await publicClient.readContract({
+        address: USDC_BASE, abi: b20Abi, functionName: "balanceOf", args: [to],
+      })) as bigint, 6));
+    const { sweepableUsdc } = await import("./ntzsFunding");
+    const sweepable = await sweepableUsdc().catch(() => 0);
+
+    /*
+     * And the shillings, because the funding path converts them.
+     *
+     * This has to agree with ensureTreasuryFunded or it is worse than not
+     * existing: a pre-flight that counts less than the funder can reach
+     * refuses orders that would have gone through, which is the same failure
+     * it was written to prevent, arriving one step earlier.
+     */
+    const { omnibusBalances } = await import("./omnibus");
+    const { getSwapRate } = await import("./ntzs");
+    const omnibus = await omnibusBalances().catch(() => ({ tzs: 0, usdc: 0 }));
+    const probe = 100_000;
+    const rate = omnibus.tzs > 0
+      ? await getSwapRate("NTZS", "USDC", probe)
+          .then((r) => Number(r.expectedOutput ?? 0) / probe).catch(() => 0)
+      : 0;
+    const convertible = rate > 0 ? (omnibus.tzs * rate) / 1.02 : 0;
+
+    /*
+     * And whatever is earning in Aave, because the funder can pull it back.
+     *
+     * This has to be counted for the same reason the shillings are: the
+     * pre-flight must not reach for less than `ensureTreasuryFunded` can.
+     * Bounded by what the hub can actually pay out today — a position is only
+     * reachable to the extent there is liquidity behind it, and promising the
+     * rest would be the overstatement this function exists to avoid.
+     */
+    const { aavePosition } = await import("./aaveYield");
+    const lent = await aavePosition();
+    const lentReachable = lent ? Math.min(lent.supplied, lent.liquidity) : 0;
+
+    return { onChain, sweepable, convertible, lent: lentReachable,
+      total: onChain + sweepable + convertible + lentReachable };
+  } catch {
+    // Unreadable is not the same as empty: the caller must not refuse on it.
+    return null;
+  }
+}
+
+/** Says why an order of this size cannot be funded, or null if it can. */
+export async function fundingRefusal(needUsdc: number): Promise<string | null> {
+  const reach = await reachableUsdc();
+  if (!reach || !(needUsdc > 0)) return null;
+  if (reach.total >= needUsdc) return null;
+
+  const { rampBalance } = await import("./ntzs");
+  const stranded = await rampBalance()
+    .then((b) => Number(b.usdcBalance ?? b.balance ?? b.usdc ?? 0))
+    .catch(() => 0);
+
+  return (
+    `This order needs ${needUsdc.toFixed(2)} USDC but only ${reach.total.toFixed(2)} can reach ` +
+    `the treasury (${reach.onChain.toFixed(2)} on-chain, ${reach.sweepable.toFixed(2)} in the omnibus, ` +
+    `${reach.convertible.toFixed(2)} convertible from shillings` +
+    (reach.lent > 0.01 ? `, ${reach.lent.toFixed(2)} withdrawable from Aave` : "") + `).` +
+    (stranded > 0.01
+      ? ` A further ${stranded.toFixed(2)} USDC sits in the nTZS settlement float, which backs balances ` +
+        `but cannot be transferred out — it can be withdrawn to mobile money, or moved by nTZS. ` +
+        `Deposits made now land in the omnibus and are spendable straight away.`
+      : "") +
+    ` Nothing was converted and your balance is unchanged.`
+  );
 }
 
 /**
@@ -482,12 +908,80 @@ export async function ensureTreasuryFunded(needUsdc: number, address?: `0x${stri
   let onHand = await read();
   if (onHand >= needUsdc) return { swept: 0, onHand };
 
+  /*
+   * Unwind the earning position before reaching across to nTZS.
+   *
+   * These are the treasury's own dollars, one transaction away, with no API
+   * and no relay between them and the trade — so they are the cheapest and
+   * most certain source there is, and trying anything else first would be
+   * asking a harder question before an easier one. It also keeps the promise
+   * `reachableUsdc` makes: that counts this position, so the funder has to be
+   * able to spend it, or the pre-flight is lying.
+   *
+   * Failure is not fatal. If the withdrawal reverts or the hub is short, the
+   * nTZS path below still runs and the refusal at the end still explains
+   * itself.
+   */
+  try {
+    const { aavePosition, withdrawFromAave } = await import("./aaveYield");
+    const lent = await aavePosition();
+    if (lent && lent.supplied > 0) {
+      await withdrawFromAave(needUsdc - onHand);
+      onHand = await read();
+      if (onHand >= needUsdc) return { swept: 0, onHand };
+    }
+  } catch { /* fall through to nTZS */ }
+
   // Only what can actually be moved — the ramp float backs balances but cannot
   // be transferred to the treasury, so counting it here would promise funding
   // that no API call can deliver.
   const { sweepableUsdc, sweepToTreasury } = await import("./ntzsFunding");
-  const available = await sweepableUsdc();
+  let available = await sweepableUsdc();
   const shortfall = needUsdc - onHand;
+
+  /*
+   * Shillings in the omnibus are dollars that have not been converted yet.
+   *
+   * This swept USDC and stopped there, so an omnibus holding half a million
+   * shillings and no dollars failed an order it could perfectly well fund —
+   * and the operator was asked to top the treasury up by hand with money the
+   * customers had already sent. The payout path has always converted for
+   * exactly this reason; the trading path never learned to.
+   *
+   * It is the same pool either way. Converting TZS to USDC inside the omnibus
+   * changes what the backing is denominated in and not how much of it there
+   * is, and ensureNtzsHasTzs converts back whenever a shilling payout needs it
+   * to. So this is a change of form, not of ownership, and it is what makes
+   * the money a customer sent the money that buys their shares.
+   */
+  if (available < shortfall) {
+    try {
+      const { omnibusBalances } = await import("./omnibus");
+      const { getSwapRate } = await import("./ntzs");
+      const { swapTzsToUsdc } = await import("./ntzsFunding");
+      const omnibus = await omnibusBalances();
+
+      if (omnibus.tzs > 0) {
+        const probe = 100_000;
+        const rate = await getSwapRate("NTZS", "USDC", probe)
+          .then((r) => Number(r.expectedOutput ?? 0) / probe)
+          .catch(() => 0);
+
+        if (rate > 0) {
+          /* A little over, so the swap's own spread cannot leave it short. */
+          const wantTzs = Math.ceil(((shortfall - available) / rate) * 1.02);
+          const tzsToSwap = Math.min(Math.floor(omnibus.tzs), wantTzs);
+          if (tzsToSwap > 0) {
+            await swapTzsToUsdc(tzsToSwap);
+            available = await sweepableUsdc();
+          }
+        }
+      }
+    } catch {
+      /* The refusal below still explains itself; a failed conversion only
+         means it could not be avoided. */
+    }
+  }
 
   if (available < shortfall) {
     /*
@@ -503,7 +997,8 @@ export async function ensureTreasuryFunded(needUsdc: number, address?: `0x${stri
 
     throw new Error(
       `This order needs ${needUsdc.toFixed(2)} USDC but only ${(onHand + available).toFixed(2)} can reach ` +
-      `the treasury (${onHand.toFixed(2)} on-chain, ${available.toFixed(2)} in the omnibus).` +
+      `the treasury (${onHand.toFixed(2)} on-chain, ${available.toFixed(2)} in the omnibus, after ` +
+      `converting what shillings the omnibus could spare).` +
       (stranded > 0.01
         ? ` A further ${stranded.toFixed(2)} USDC sits in the nTZS settlement float, which backs balances ` +
           `but cannot be transferred out — it can be withdrawn to mobile money, or moved by nTZS. ` +
@@ -528,4 +1023,49 @@ export async function ensureTreasuryFunded(needUsdc: number, address?: `0x${stri
     );
   }
   return { swept: amount, onHand };
+}
+
+/**
+ * A send failure in one sentence somebody can act on.
+ *
+ * viem's errors are built for a developer with a debugger: the one that
+ * failed a daily anchor ran to twelve lines and carried the RPC URL, the
+ * nonce, the full signed transaction and the whole calldata as hex. That
+ * landed verbatim on the exchange's oversight page, where it is unreadable,
+ * unactionable, and more of CAPX's internals than a supervisor has any
+ * business seeing.
+ *
+ * So the cause is named and the rest is dropped. The raw text stays in the
+ * server logs, which is where a stack trace belongs.
+ */
+export function describeSendFailure(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e ?? "");
+  const t = raw.toLowerCase();
+
+  /* Transient, and the common one: a free endpoint rate-limiting a send.
+     Worth saying it will be retried, because it will. */
+  if (t.includes("429") || t.includes("too many requests") || t.includes("rate limit")) {
+    return "Base rate-limited the transaction. It will be retried on the next run.";
+  }
+  if (t.includes("insufficient funds")) {
+    return "The treasury wallet has no ETH on Base to pay for the transaction.";
+  }
+  if (t.includes("nonce too low") || t.includes("already known")
+      || t.includes("replacement transaction underpriced")) {
+    return "A transaction with this nonce is already in flight. It may still confirm.";
+  }
+  if (t.includes("timeout") || t.includes("timed out")) {
+    return "Base did not answer in time. The transaction may still have been accepted.";
+  }
+  if (t.includes("gas") && t.includes("price")) {
+    return "Base refused the gas price. It will be retried on the next run.";
+  }
+
+  /*
+   * Anything unrecognised keeps its first line and no more. A message with
+   * no newline is capped instead, so a single enormous line cannot get
+   * through on a technicality.
+   */
+  const first = raw.split("\n")[0].trim();
+  return first.length > 160 ? `${first.slice(0, 157)}…` : first || "The transaction could not be sent.";
 }

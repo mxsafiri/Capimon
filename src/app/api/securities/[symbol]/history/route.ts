@@ -1,72 +1,45 @@
 import { NextResponse } from "next/server";
-import { dseHistory } from "@/lib/dse";
-import { dseSecurity } from "@/lib/dseSecurities";
-import { db, dbConfigured, migrate } from "@/lib/db";
 import { after } from "next/server";
-import { syncOraclePoints, oracleHistory } from "@/lib/oracleHistory";
+import { priceHistory } from "@/lib/priceHistory";
 
 export const dynamic = "force-dynamic";
 // The background catch-up of oracle events runs after the response.
 export const maxDuration = 60;
 
-/** A DSE security's closing prices, one point per session the exchange printed. */
-export async function GET(_req: Request, { params }: { params: Promise<{ symbol: string }> }) {
+/**
+ * A security's price series, on either board.
+ *
+ * The series itself, its fallbacks and the order they are tried live in
+ * lib/priceHistory.ts, so the partner API serves the identical data rather
+ * than a second implementation of it. What is left here is HTTP: read the
+ * symbol, pick a cache header, keep the oracle current in the background.
+ */
+export async function GET(req: Request, { params }: { params: Promise<{ symbol: string }> }) {
   const { symbol } = await params;
-  const sec = await dseSecurity(symbol);
-  if (!sec) return NextResponse.json({ ok: false, code: "not_found" }, { status: 404 });
-  let candles = await dseHistory(sec.symbol, 365).catch(() => []);
-  let cachedAt: string | null = null;
-  let source: "dse" | "saved" | "saved+oracle" | "oracle" = "dse";
-  /*
-   * Kept on success, served on failure.
-   *
-   * A chart that goes blank whenever the exchange's server does reads as our
-   * fault. The last good series is still true up to its date, so it is shown,
-   * with when it was fetched.
-   */
-  if (dbConfigured) {
-    try {
-      await migrate();
-      if (candles.length > 1) {
-        await db()`
-          insert into capx.price_history_cache (symbol, candles, fetched_at)
-          values (${sec.symbol}, ${db().json(JSON.parse(JSON.stringify(candles)))}, now())
-          on conflict (symbol) do update set candles = excluded.candles, fetched_at = now()`;
-      } else {
-        const [row] = await db()<{ candles: typeof candles; fetched_at: string }[]>`
-          select candles, fetched_at from capx.price_history_cache where symbol = ${sec.symbol}`;
-        if (row) { candles = row.candles; cachedAt = new Date(row.fetched_at).toISOString(); }
+  /* The range decides the candle size, so it has to reach priceHistory —
+     a day of daily bars is one bar. */
+  const days = Number(new URL(req.url).searchParams.get("days") ?? 365);
 
-        /*
-         * The oracle's own record, as the last resort and to bring a saved
-         * chart up to date. Its published prices are permanent on Base, so
-         * this works even when nothing was ever saved from the exchange.
-         */
-        await syncOraclePoints(12).catch(() => null);
-        const ours = await oracleHistory(sec.symbol).catch(() => []);
-        const lastT = candles.length ? candles[candles.length - 1].t : 0;
-        const newer = ours.filter((p) => p.t > lastT + 3600);
-        if (newer.length) {
-          candles = [...candles, ...newer];
-          source = candles.length === newer.length ? "oracle" : "saved+oracle";
-        } else if (row) {
-          source = "saved";
-        }
-      }
-    } catch { /* no fallback is no worse than before */ }
+  // Deferred, so a reader never waits for the catch-up — it only needs to be
+  // complete before the next outage, not during this request.
+  const result = await priceHistory(symbol, {
+    sync: false, days: Number.isFinite(days) ? days : 365,
+  });
+  if (!result) return NextResponse.json({ ok: false, code: "not_found" }, { status: 404 });
 
-    // Keep the oracle history current in the background, so it is complete
-    // before the next outage rather than started during it.
-    after(() => syncOraclePoints(60).catch(() => null));
-  }
+  after(async () => {
+    const { syncOraclePoints } = await import("@/lib/oracleHistory");
+    await syncOraclePoints(60).catch(() => null);
+  });
+
   return NextResponse.json(
-    { ok: true, candles, cachedAt, source },
-    // A session's close does not change once printed, so this can be cached
-    // for a good while; the window is short enough to pick up today's.
-    // A fallback is still filling in, so it is cached briefly; an exchange
-    // series does not change once printed.
-    { headers: { "cache-control": source === "dse"
+    { ok: true, candles: result.candles, cachedAt: result.cachedAt, source: result.source },
+    /* A session's close does not change once printed, so a live DSE series
+       keeps for a while. Live trades do change, so they do not. */
+    { headers: { "cache-control": result.source === "dse"
         ? "public, max-age=300, stale-while-revalidate=3600"
+        : result.source === "market"
+        ? "public, max-age=15, stale-while-revalidate=60"
         : "public, max-age=30" } },
   );
 }

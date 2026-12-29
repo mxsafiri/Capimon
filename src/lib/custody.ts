@@ -56,7 +56,13 @@ export type Backing = {
   /** False when the attestation has expired or none is approved. */
   fresh: boolean;
   /** Which record the custody figures came from. */
-  custodySource: "chain" | "filed" | "none";
+  /**
+   * Where the locked figure came from, best first.
+   *
+   * "csd" is the exchange's own `pledgedBalance`: the only one of the three
+   * that nobody involved in issuing the token wrote.
+   */
+  custodySource: "csd" | "chain" | "filed" | "none";
   /** Set when the filed copy and the published registry entry disagree. */
   custodyMismatch: string | null;
   expiresAt: string | null;
@@ -103,6 +109,18 @@ export async function issuedQuantity(security: string): Promise<number> {
 }
 
 export async function backing(security: string): Promise<Backing> {
+  /*
+   * A token CAPX did not issue is backed by what CAPX holds.
+   *
+   * Measuring an external listing the usual way compared the token's whole
+   * supply — every subscriber's DPRI, not ours — against our issuance log,
+   * which read as a huge unrecorded mint and offered to burn other people's
+   * tokens. There is no attestation and no issuance here: the treasury's
+   * balance is the backing and customers' claims are what it must cover.
+   */
+  const ext = await externalBacking(security);
+  if (ext) return ext;
+
   const [att, onchain, chain, recorded, clientHeld] = await Promise.all([
     activeAttestation(security),
     onchainCustody(security).catch(() => null),
@@ -155,9 +173,32 @@ export async function backing(security: string): Promise<Backing> {
    * headroom, and the drift stays visible instead of being averaged away.
    */
   const committed = Math.max(issued, recorded);
-  const locked = usable
+  /*
+   * The CSD's own figure, which outranks both of the others.
+   *
+   * The attestation is a document saying a lock exists and the registry is
+   * CAPX's claim that it does. `pledgedBalance` is the exchange reporting
+   * what it has actually locked — a number neither CAPX nor the broker
+   * writes, and the only one of the three that is not somebody's assertion.
+   *
+   * It joins the minimum rather than replacing it. If the CSD says less is
+   * locked than the paperwork claims, the CSD is right and the difference is
+   * over-issuance waiting to happen; if it says more, the extra is not
+   * backing anything we have recorded and minting against it would be
+   * minting against a lock we cannot account for. Null is not zero: an
+   * unreachable exchange is not evidence that a pledge was released, and
+   * treating it as such would strand every token behind an outage.
+   */
+  const csd = await (await import("./pledges")).csdLocked(security).catch(() => null);
+  if (csd !== null && att && csd !== att.locked) {
+    custodyMismatch = (custodyMismatch ? `${custodyMismatch} ` : "")
+      + `The CSD reports ${csd} pledged against the filed ${att.locked}.`;
+  }
+
+  const claimedLocked = usable
     ? (att ? Math.min(usable.locked, att.locked) : usable.locked)
     : att?.locked ?? 0;
+  const locked = csd === null ? claimedLocked : Math.min(claimedLocked, csd);
   const underlying = usable
     ? (att ? Math.min(usable.quantity, att.quantity) : usable.quantity)
     : att?.quantity ?? 0;
@@ -179,7 +220,7 @@ export async function backing(security: string): Promise<Backing> {
     // Freshness is the registry's to decide once it has a statement: an entry
     // that has expired on-chain backs nothing, whatever the desk still shows.
     fresh: usable ? true : !!att,
-    custodySource,
+    custodySource: csd !== null ? "csd" as const : custodySource,
     custodyMismatch,
     expiresAt: usable?.expiresAt ?? att?.expires_at ?? null,
     lastVerified: usable?.issuedAt ?? att?.issued_at ?? null,
@@ -321,4 +362,47 @@ export async function recordBurnFromChain(
     insert into capx.issuance_events (security, kind, quantity, tx_hash, actor)
     values (${security}, 'burn', ${burned}, ${input.txHash ?? null}, ${input.actor ?? "burn"})`;
   return { recorded, issued: chain.quantity, burned };
+}
+
+
+/**
+ * Backing for a listing CAPX bought rather than minted, or null when the
+ * security is one CAPX tokenised itself.
+ */
+async function externalBacking(security: string): Promise<Backing | null> {
+  const { dseSecurity } = await import("./dseSecurities");
+  const sec = await dseSecurity(security).catch(() => null);
+  if (!sec || sec.kind !== "external") return null;
+
+  const [{ treasuryHoldings }, { totalLiabilities }] = await Promise.all([
+    import("./treasury"), import("./ledger"),
+  ]);
+  const [t, ls] = await Promise.all([
+    treasuryHoldings().catch(() => null),
+    totalLiabilities().catch(() => [] as { asset: string; amount: number }[]),
+  ]);
+  const held = t?.holdings.find((h) => h.asset === sec.symbol)?.qty ?? 0;
+  const clientHeld = ls.find((l) => l.asset === sec.symbol)?.amount ?? 0;
+
+  return {
+    security: sec.symbol,
+    custodian: sec.issuer ?? "External issuer",
+    underlying: held,
+    locked: held,
+    // What customers are owed is the only "issued" figure that means anything
+    // here; the token's supply belongs to its issuer and everyone else holding it.
+    issued: clientHeld,
+    clientHeld,
+    unallocated: Math.max(0, held - clientHeld),
+    recorded: clientHeld,
+    drift: 0,
+    source: "chain",
+    ratioPct: clientHeld > 0 ? (held / clientHeld) * 100 : null,
+    headroom: Math.max(0, held - clientHeld),
+    fresh: held > 0,
+    custodySource: "chain",
+    custodyMismatch: null,
+    expiresAt: null,
+    lastVerified: new Date().toISOString(),
+  };
 }

@@ -35,10 +35,49 @@ const TERMINAL_BAD = /(fail|cancel|expir|reject|declin|revers|abandon|timed?_?ou
  * the customer was told a payment was on its way that they had already
  * cancelled. Ageing it out is presentation only — the row keeps being checked
  * below, so a collection that somehow lands later is still credited.
+ *
+ * Five minutes, because that is longer than a prompt survives on the handset.
+ * The cost of being early is a banner disappearing from a payment that then
+ * arrives and is credited anyway; the cost of being late is telling somebody
+ * their money is coming when it is not.
  */
-const STALE_AFTER_MS = 30 * 60_000;
-/** A bank reference is open for 72 hours, not the life of a phone prompt. */
-const BANK_STALE_AFTER_MS = 72 * 3600_000;
+const STALE_AFTER_MS = 5 * 60_000;
+/*
+ * A bank transfer ages out of the page just as quickly, and for the same
+ * reason: a banner still saying "on its way" an hour after somebody decided
+ * not to send it is the app being wrong out loud. The reference itself stays
+ * open for its full 72 hours — this is presentation, and an expired row is
+ * still watched and still credited if the money arrives on day three. The
+ * instructions panel is the customer's own screen state and is not touched
+ * by this, so a transfer being typed into a banking app at minute ten does
+ * not have its account number disappear mid-copy.
+ */
+const BANK_STALE_AFTER_MS = 5 * 60_000;
+
+/**
+ * Tells the partner their customer's money landed.
+ *
+ * The docs name `deposit.credited` as the one to wire up if money looks slow
+ * to arrive, and until now the collection path never sent it. A partner who
+ * followed that advice for mobile money heard nothing at all: the credit
+ * happened on a cron, in a sweep with no request behind it and nobody to
+ * report to. Announcing it here is the same event the stablecoin path already
+ * sends, from the one place every collection is credited.
+ *
+ * Best-effort on purpose. A webhook endpoint that is down must not leave a
+ * deposit uncredited — the money has arrived and the ledger already says so.
+ */
+async function announce(d: { partner_id: string | null; partner_ref: string | null;
+                             id: string; user_id: string },
+                        payload: Record<string, unknown>) {
+  if (!d.partner_id) return;
+  try {
+    const { emit } = await import("@/lib/partners");
+    await emit(d.partner_id, "deposit.credited", {
+      deposit_id: d.id, user_id: d.user_id, reference: d.partner_ref, ...payload,
+    });
+  } catch { /* the credit stands either way */ }
+}
 
 /**
  * Settles pending deposits: confirm the collection landed and credit the
@@ -52,7 +91,32 @@ const BANK_STALE_AFTER_MS = 72 * 3600_000;
  *
  * Safe to call from a cron, a webhook, or the user polling their own deposit.
  */
-export async function settlePending(): Promise<{ checked: number; results: Record<string, string>[] }> {
+export async function settlePending(
+  /**
+   * One customer's deposits, rather than everybody's.
+   *
+   * The sweep runs on a cron every half hour, which is the right cadence
+   * for catching everything and a poor one for somebody standing there
+   * having just paid. Scoped to a single account, the same work is
+   * cheap enough to run while they watch — and it is the same work: the
+   * money still has to have arrived at nTZS, and nothing here credits
+   * anything on a client's say-so.
+   */
+  onlyUserId?: string,
+  /**
+   * Narrows the sweep to deposits somebody is plausibly still waiting on.
+   *
+   * The full pass deliberately keeps watching 'expired' rows forever, because
+   * expired means "stop showing this as in flight" and never "stop crediting
+   * it if the money arrives". That is right once every half hour and wrong
+   * once a minute: it would ask nTZS about months of dead prompts, sixty
+   * times an hour, to catch the one live payment in the set.
+   *
+   * So the fast path asks only about collections young enough to still be in
+   * flight. The full sweep is unchanged and still catches everything else.
+   */
+  opts: { maxAgeMs?: number } = {},
+): Promise<{ checked: number; results: Record<string, string>[] }> {
   // Settlement only needs the database and nTZS; the treasury is required for
   // the wallet route's transfer leg, not for a ramp credit.
   if (!dbConfigured || !ntzsConfigured) return { checked: 0, results: [] };
@@ -60,17 +124,29 @@ export async function settlePending(): Promise<{ checked: number; results: Recor
   await migrate();
   const sql = db();
 
+  /* The partner who brought the deposit, and their own name for the customer,
+     so a credit can be announced to them the moment it happens rather than
+     waiting to be discovered by a poll. */
   const pending = await sql<{ id: string; user_id: string; ntzs_deposit_id: string;
                              amount_tzs: number; age_ms: number;
+                             partner_id: string | null; partner_ref: string | null;
                              metadata: { route?: string; quotedUsdc?: number; paymentMethod?: string } }[]>`
-    select id::text, user_id::text, ntzs_deposit_id, amount_tzs, metadata,
-           extract(epoch from (now() - created_at)) * 1000 as age_ms
-      from capx.deposits
+    select d.id::text, d.user_id::text, d.ntzs_deposit_id, d.amount_tzs, d.metadata,
+           d.partner_id::text, u.partner_ref,
+           extract(epoch from (now() - d.created_at)) * 1000 as age_ms
+      from capx.deposits d
+      join capx.users u on u.id = d.user_id
      -- 'expired' is still watched: it means "stop showing this as in flight",
      -- never "stop crediting it if the money arrives".
-     where status in ('pending','uncertain','expired') and ntzs_deposit_id is not null
-     order by created_at asc
-     limit 20`;
+     where d.ntzs_deposit_id is not null
+       and (${opts.maxAgeMs ?? null}::bigint is null
+            or (d.status in ('pending','uncertain')
+                and d.created_at > now() - make_interval(secs => ${(opts.maxAgeMs ?? 0) / 1000})))
+       and (${opts.maxAgeMs ?? null}::bigint is not null
+            or d.status in ('pending','uncertain','expired'))
+       ${onlyUserId ? sql`and d.user_id = ${onlyUserId}::uuid` : sql``}
+     order by d.created_at asc
+     limit ${opts.maxAgeMs ? 10 : 20}`;
 
   const results: Record<string, string>[] = [];
 
@@ -91,11 +167,24 @@ export async function settlePending(): Promise<{ checked: number; results: Recor
         if (!remote.status) {
           const list = await rampSettlements().catch(() => null);
           const rows = (list?.settlements ?? list?.data ?? []) as Record<string, unknown>[];
+          /*
+           * By identifier only.
+           *
+           * There used to be a fallback here that matched a settlement to a
+           * deposit on the shilling amount alone, to recover rows whose
+           * upstream id we had failed to store. It credited a customer twice:
+           * a prompt that never arrived, a second attempt for the same 2,000
+           * that was paid, and one settlement that matched both rows because
+           * both were for 2,000.
+           *
+           * An amount is not an identity. Recovering an unmatched deposit is
+           * a job for the desk, where somebody looks at it; guessing costs
+           * real money and the guess is wrong exactly when two attempts are
+           * involved, which is the commonest way a deposit goes wrong.
+           */
           const match = rows.find((r) =>
             [r.id, r.reference, r.quoteId, r.settlementId]
-              .some((v) => v && String(v) === d.ntzs_deposit_id)
-            // Last resort: the same shilling amount, still unsettled locally.
-            || Number(r.tzsAmount ?? r.amountTzs ?? r.tzs ?? 0) === d.amount_tzs);
+              .some((v) => v && String(v) === d.ntzs_deposit_id));
           if (match) remote = match;
         }
       } else {
@@ -134,6 +223,29 @@ export async function settlePending(): Promise<{ checked: number; results: Recor
       // in TZS. Nothing is converted here — the swap to USDC happens when the
       // user buys, so the rate they get is the rate at the moment they invest.
       // This is what keeps owed and held both in TZS.
+      /*
+       * One upstream payment credits one account, once.
+       *
+       * The ledger's own ref keys on our deposit row, so two rows pointing at
+       * the same upstream collection each look new to it. This is the guard
+       * that notices: if another settled deposit already carries this
+       * reference, the money arrived once and has been credited once, and
+       * this row is the attempt that was never paid.
+       */
+      if (reference) {
+        const [twin] = await sql<{ id: string }[]>`
+          select id::text from capx.deposits
+           where ntzs_reference = ${reference} and id <> ${d.id}::uuid
+             and status = 'settled' limit 1`;
+        if (twin) {
+          await sql`update capx.deposits
+                       set status = 'duplicate', error = ${`same upstream payment as ${twin.id}`}
+                     where id = ${d.id}`;
+          results.push({ id: d.id, outcome: `duplicate of ${twin.id} — not credited` });
+          continue;
+        }
+      }
+
       if (!viaRamp) {
         const route = d.metadata?.route ?? "treasury";
         await record([
@@ -150,6 +262,8 @@ export async function settlePending(): Promise<{ checked: number; results: Recor
           title: `${d.amount_tzs.toLocaleString()} TZS added`,
           body: "Your deposit cleared and is ready to invest.",
         });
+        await announce(d, { route, amount_tzs: d.amount_tzs, token: "NTZS", asset: "TZS",
+                            amount: d.amount_tzs, status: "settled" });
         results.push({ id: d.id, outcome: `credited ${d.amount_tzs.toLocaleString()} TZS` });
         continue;
       }
@@ -181,6 +295,9 @@ export async function settlePending(): Promise<{ checked: number; results: Recor
         title: `$${usdc.toFixed(2)} added`,
         body: `Your ${d.amount_tzs.toLocaleString()} TZS deposit cleared.`,
       });
+      await announce(d, { route: "ramp", amount_tzs: d.amount_tzs, token: "USDC",
+                          asset: "USDC", amount: usdc, usdc_credited: usdc,
+                          status: "settled" });
       results.push({ id: d.id, outcome: `credited ${usdc.toFixed(2)} USDC` });
     } catch (e) {
       const message = e instanceof Error ? e.message : "settlement failed";
@@ -207,6 +324,9 @@ export async function settlePending(): Promise<{ checked: number; results: Recor
  * minutes for the next pass.
  */
 async function permitted(req: Request): Promise<boolean> {
+  // Vercel's scheduler marker, for deployments with no CRON_SECRET set: the
+  // header is added by the platform and stripped from inbound requests.
+  if (req.headers.get("x-vercel-cron")) return true;
   const given = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
   if (given) {
     for (const secret of [process.env.CRON_SECRET, process.env.ADMIN_TOKEN]) {
@@ -228,6 +348,39 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, code: "unauthorised" }, { status: 401 });
   }
   const settled = await settlePending();
+
+  /*
+   * Stablecoin transfers waiting on finality.
+   *
+   * These belong on this sweep and not on the thrice-daily tick, where they
+   * were: a transfer is safe about a minute after it is mined, so a cron that
+   * runs at five, six and three in the afternoon could leave a credited-in-
+   * principle deposit sitting for the better part of a day. Fifteen minutes
+   * is the right outer bound, and a partner reading their deposits settles
+   * their own sooner still.
+   */
+  const { settleStablecoinDeposits } = await import("@/lib/stablecoinDeposits");
+  const stablecoin = await settleStablecoinDeposits().catch(
+    (e) => ({ error: e instanceof Error ? e.message : "failed" }));
+
+  /*
+   * Orders whose shillings were converted and whose trade then failed.
+   *
+   * This repairs the worst state a customer can be left in: money taken,
+   * nothing bought, balance showing a currency they did not ask for. It was
+   * on the thrice-daily tick, whose own comment said it ran "every tick
+   * rather than once a day" — true of the job and not of the schedule, which
+   * fires at five, six and three. Somebody whose buy failed at nine in the
+   * morning waited six hours to be made whole, and one failing after three
+   * waited until the next day.
+   *
+   * Fifteen minutes is the outer bound now, and a partner retrying the order
+   * repairs their own customer sooner than that.
+   */
+  const { reconcileSwaps } = await import("@/lib/usOrders");
+  const strandedSwaps = await reconcileSwaps().catch(
+    (e) => ({ error: e instanceof Error ? e.message : "failed" }));
+
   /*
    * Also finish any order that failed after its shillings were converted. That
    * unwind is the missing half of an interrupted order, so it belongs here
@@ -237,7 +390,24 @@ export async function POST(req: Request) {
   const { reconcileSwapDrift } = await import("@/lib/reconcile");
   const repaired = await reconcileSwapDrift().catch(
     (e) => ({ applied: false, reason: e instanceof Error ? e.message : "reconcile failed" }));
-  return NextResponse.json({ ok: true, ...settled, repaired },
+
+  /*
+   * Last, and only what is over the buffer.
+   *
+   * Everything above this line can move the treasury's dollars — a deposit
+   * credits, a stranded swap unwinds, a payout funds itself. Supplying first
+   * would lend out money those steps are about to need and make them withdraw
+   * it straight back, paying gas twice to end where it started. So the float
+   * is put to work once the sweep has finished deciding what the float is.
+   *
+   * It returns rather than throws when the flag is off, so a deployment that
+   * has not opted in simply reports "disabled" here twice an hour.
+   */
+  const { supplyIdleUsdc } = await import("@/lib/aaveYield");
+  const lent = await supplyIdleUsdc().catch(
+    (e) => ({ supplied: 0, reason: e instanceof Error ? e.message : "supply failed" }));
+
+  return NextResponse.json({ ok: true, strandedSwaps, stablecoin, ...settled, repaired, lent },
     { headers: { "cache-control": "no-store" } });
 }
 

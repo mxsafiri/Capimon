@@ -1,5 +1,6 @@
 "use client";
 
+import { Arrow } from "./icons/Arrow";
 import Link from "next/link";
 import { motion } from "motion/react";
 import { useMemo } from "react";
@@ -38,7 +39,7 @@ export function MobileProducts() {
     {
       eyebrow: t("First market · Dar es Salaam Stock Exchange"),
       title: t("Tanzanian shares"),
-      body: t("Listed Tanzanian companies, bought in shillings and settled the same day. One token is one share, held in custody."),
+      body: t("Listed Tanzanian companies, traded 24/7 in shillings and settled the same day. One token is one share, held in custody."),
       cta: t("Buy CRDB in shillings"), href: "/markets/crdb",
     },
     {
@@ -109,7 +110,7 @@ export function MobileProducts() {
               <h3 className="mt-2 font-[family-name:var(--font-display)] text-[22px] font-medium tracking-[-0.03em]">{c.title}</h3>
               <p className="mt-2 flex-1 text-[14px] leading-relaxed text-[var(--muted)]">{c.body}</p>
               <Link href={c.href} className="mt-5 inline-flex w-fit items-center gap-2 rounded-lg bg-[var(--fg)] px-4 py-2.5 text-[13px] font-medium text-[var(--bg)]">
-                {c.cta} <span aria-hidden>→</span>
+                {c.cta} <Arrow />
               </Link>
             </div>
           );

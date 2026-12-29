@@ -7,6 +7,12 @@ import { Counter } from "./Counter";
 import { Reveal } from "./Reveal";
 import { WalletSection } from "./WalletSection";
 import { KycPrompt } from "./KycPrompt";
+import { WalletLinkPrompt } from "./WalletLinkPrompt";
+import { RecurringBuys } from "./RecurringBuys";
+import { SendShares } from "./SendShares";
+import { ReceiveShares } from "./ReceiveShares";
+import { useDse } from "@/lib/useDse";
+import { useMarkets } from "@/lib/useMarkets";
 import { usd, costLabel } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import { NtzsIcon } from "./icons/Ntzs";
@@ -22,6 +28,9 @@ export function CustodialPortfolio() {
    * about how they are read.
    */
   const { currency, setCurrency, canShowTzs, format: money } = useCurrency();
+  // Hooks before the early return: a plan can only be made in something live.
+  const dse = useDse();
+  const { data: usMarkets } = useMarkets();
   if (!account) return null;
 
   const { tzs, cashTzs, positions, equity, total } = account;
@@ -33,7 +42,15 @@ export function CustodialPortfolio() {
   const sign = (n: number) => `${n >= 0 ? "+" : "−"}${money(Math.abs(n))}`;
 
   return (
-    <div className="mx-auto max-w-[1400px] px-4 pb-12 pt-3 sm:px-8 sm:pt-9">
+    /*
+      * Narrower than the marketing pages on purpose.
+      *
+      * 1400px is right for a wall of markets; for a book with a balance, four
+      * figures and a handful of holdings it stretched every row across a
+      * monitor and left the reader's eye travelling between a label on one
+      * side and its number on the other.
+      */
+    <div className="mx-auto max-w-[1080px] px-4 pb-12 pt-3 sm:px-8 sm:pt-9">
       {/*
         * The balance is the headline.
         *
@@ -45,6 +62,32 @@ export function CustodialPortfolio() {
         * out lives in Account, where people look for it.
         */}
       <Reveal>
+        {/*
+          * The balance, inside something.
+          *
+          * It was three groups of numbers floating on the page background
+          * with only whitespace between them and the standing order below,
+          * so the eye had nothing telling it where the summary ended. A
+          * single card draws that line, and the shares/cash strip sits
+          * inside it as a panel rather than beside it as a fragment.
+          */}
+        {/*
+          * Greeted by the name they chose.
+          *
+          * The handle was here already, as a small grey line that read as a
+          * label on the card rather than as anything addressed to the person
+          * holding the phone. Same information, said as a greeting — and the
+          * handle first, because a username is what somebody picked to be
+          * called and an email address is what they had to type.
+          */}
+        <p className="mb-2 text-[13px] text-[var(--muted)]">
+          {t("Welcome back")}
+          {account.user.username
+            ? <span className="text-[var(--fg)]">, {account.user.username}</span>
+            : account.user.name ? <span className="text-[var(--fg)]">, {account.user.name.split(/\s+/)[0]}</span> : ""}
+        </p>
+
+        <div className="rounded-3xl border hairline p-4 sm:p-5">
         <div className="flex items-center justify-between gap-3 text-[12px] text-[var(--muted)]">
           <span className="flex min-w-0 items-center gap-2">
             <span className="truncate">{account.user.username ? `@${account.user.username}` : account.user.email}</span>
@@ -90,7 +133,7 @@ export function CustodialPortfolio() {
             </div>
           </div>
 
-          <div className="grid w-full grid-cols-2 gap-px overflow-hidden rounded-2xl bg-[var(--border)] sm:w-auto sm:min-w-[340px]">
+          <div className="grid w-full grid-cols-2 gap-px overflow-hidden rounded-2xl border hairline bg-[var(--border)] sm:w-auto sm:min-w-[340px]">
             <Cell label={t("Shares")} value={<Counter value={equity} format={money} />} />
             <Cell
               label={t("Cash")}
@@ -103,12 +146,57 @@ export function CustodialPortfolio() {
             />
           </div>
         </div>
+        </div>
       </Reveal>
 
 
       {/* Above the money, because an unverified account is a limit on what
           they can do with it. */}
-      <div className="mt-3"><KycPrompt /></div>
+      <div className="mt-3 grid gap-2"><KycPrompt /><WalletLinkPrompt /></div>
+
+      {/*
+        * Under the balance, because a standing order spends it.
+        *
+        * A plan is only offered in something that is actually trading: an
+        * external listing that has closed, or a suspended share, would take
+        * the money and refuse the order every month.
+        */}
+      {/* Anchored, so a link can land on the standing orders directly. */}
+      <div id="recurring" className="scroll-mt-24" />
+      {/*
+        * Both boards, because a standing order is about the habit rather
+        * than the market.
+        *
+        * It was DSE-only for the reason all of this started there, not for
+        * any reason that survives: the plan is denominated in shillings
+        * either way, and a US name simply converts at buy time the way the
+        * manual ticket already does. Shilling listings lead, because that is
+        * what most people here are saving into.
+        *
+        * Prices are carried in each listing's own currency so the preview can
+        * say what a plan actually buys; a dollar price through the live rate
+        * is the same arithmetic the order will do.
+        */}
+      <RecurringBuys securities={[
+        ...dse
+          .filter((d) => d.status === "live")
+          /* CRDB first, then the rest of the Dar es Salaam board
+             alphabetically. It is the listing most people here are saving
+             into and the one the whole app opens on, so it should not be
+             third in a dropdown because of where it falls in the alphabet. */
+          .sort((a, b) =>
+            (a.symbol === "CRDB" ? -1 : b.symbol === "CRDB" ? 1 : 0) ||
+            a.symbol.localeCompare(b.symbol))
+          .map((d) => ({ symbol: d.symbol, name: d.name, logo: d.logo, price: d.price, currency: "TZS" as const })),
+        /* Then the US names. Shillings before dollars throughout: the second
+           board is the second act. */
+        ...(usMarkets?.markets ?? [])
+          .slice()
+          .sort((a, b) => a.ticker.localeCompare(b.ticker))
+          .map((m) => ({
+            symbol: m.symbol, name: m.name, logo: m.logo, price: m.price, currency: "USD" as const,
+          })),
+      ]} />
 
       {/*
         * Money first, then what it bought.
@@ -153,9 +241,18 @@ export function CustodialPortfolio() {
                         </Link>
                       ))}
                     </div>
+
+                    {/* Under the holdings, because sending starts with
+                        looking at what you hold. */}
+                    <SendShares positions={positions.map((p) => ({
+                      symbol: p.symbol, ticker: p.ticker, qty: p.qty }))} />
                   </Reveal>
         ) : null}
       />
+
+      {/* Outside the holdings, because bringing shares in is one way to
+          start holding any — an empty portfolio still needs this. */}
+      <ReceiveShares />
 
     </div>
   );

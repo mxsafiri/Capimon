@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import { Arrow } from "./icons/Arrow";
+import { pollWhileVisible } from "@/lib/usePoll";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { isAddress } from "viem";
@@ -13,6 +15,7 @@ import { Counter } from "./Counter";
 import { Reveal } from "./Reveal";
 import { UsdcIcon } from "./icons/Usdc";
 import { CostBasis } from "./CostBasis";
+import { SelfCustodyOrders } from "./SelfCustodyOrders";
 import { useCapimonAccount } from "@/lib/useCapimonAccount";
 import { CustodialPortfolio } from "./CustodialPortfolio";
 import { usd, compactUsd, short } from "@/lib/format";
@@ -21,6 +24,11 @@ import { useT } from "@/lib/i18n";
 type Position = {
   symbol: string; ticker: string; name: string; color: string; token: string;
   qty: number; price: number; change: number; value: number;
+  /** Where the mark is quoted. A DSE listing is priced in shillings. */
+  currency?: "USD" | "TZS";
+  priceTzs?: number | null;
+  /** The company's artwork, where the registry has one. */
+  logo?: string | null;
 };
 type Portfolio = { ok: boolean; positions: Position[]; equity: number; cash: number; total: number; gas: number; error?: string };
 
@@ -41,6 +49,24 @@ export function PortfolioView() {
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  /*
+   * The shilling rate, so a DSE mark is legible to somebody reading in
+   * dollars and a dollar total is legible to somebody who thinks in
+   * shillings. One number, at the foot, rather than a second column.
+   */
+  const [rate, setRate] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/ntzs/rate", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j) => {
+        const out = Number(j?.expectedOutput ?? 0);
+        if (alive && j?.ok && out > 0) setRate(out / 100_000);
+      })
+      .catch(() => { /* the line is simply not shown */ });
+    return () => { alive = false; };
+  }, []);
+
   useEffect(() => {
     if (!address) return;
     let alive = true;
@@ -60,8 +86,32 @@ export function PortfolioView() {
     };
     // Deferred so the first read does not set state inside the effect body.
     const first = setTimeout(load, 0);
-    const id = setInterval(load, 20_000);
-    return () => { alive = false; clearTimeout(first); clearInterval(id); };
+    const stop = pollWhileVisible(load, 20_000);
+    /*
+     * A trade the customer just made should not wait out the poll.
+     *
+     * The ticket announces its own settlement, and this listens — otherwise
+     * somebody who has watched the transaction confirm in their wallet comes
+     * back to a page that still says they hold nothing, for up to twenty
+     * seconds, which reads as the trade not having worked.
+     *
+     * Twice, a moment apart: the send is mined before this fires, but a
+     * public RPC can still be serving the pre-trade balance for a second or
+     * two afterwards.
+     */
+    const onSettled = () => {
+      load();
+      window.setTimeout(load, 2500);
+    };
+    window.addEventListener("capx:settled", onSettled);
+    window.addEventListener("capx:refresh", load);
+    return () => {
+      alive = false;
+      clearTimeout(first);
+      stop();
+      window.removeEventListener("capx:settled", onSettled);
+      window.removeEventListener("capx:refresh", load);
+    };
   }, [address]);
 
   // Signed into a custodial account and no wallet connected: that book is the
@@ -140,7 +190,7 @@ export function PortfolioView() {
               )}
             </p>
             <Link href="/markets" className="mt-6 inline-block rounded-full bg-[var(--fg)] px-6 py-3 text-sm font-medium text-[var(--bg)]">
-              Browse markets →
+              Browse markets <Arrow />
             </Link>
           </div>
         ) : (
@@ -154,11 +204,13 @@ export function PortfolioView() {
                 <Link key={p.symbol} href={`/markets/${p.ticker.toLowerCase()}`}
                   className="block rounded-2xl border hairline p-4 transition-colors active:surface">
                   <div className="flex items-center gap-3">
-                    <AssetLogo logo={markets?.markets.find((x) => x.symbol === p.symbol)?.logo} ticker={p.ticker} color={p.color} size={40} />
+                    <AssetLogo logo={p.logo ?? markets?.markets.find((x) => x.symbol === p.symbol)?.logo} ticker={p.ticker} color={p.color} size={40} />
                     <span className="min-w-0 flex-1">
                       <span className="block text-[15px] font-medium">{p.ticker}</span>
                       <span className="tnum block truncate text-xs text-[var(--muted)]">
-                        {p.qty.toFixed(6)} @ {usd(p.price)}
+                        {p.qty.toFixed(6)} @ {p.currency === "TZS" && p.priceTzs
+                          ? `${Math.round(p.priceTzs).toLocaleString()} TZS`
+                          : usd(p.price)}
                       </span>
                     </span>
                     <Sparkline data={(m?.history ?? []).slice(-30)}
@@ -183,7 +235,7 @@ export function PortfolioView() {
             <table className="w-full min-w-[720px] border-collapse">
               <thead className="border-b hairline">
                 <tr>
-                  {["Position", "Quantity", "Mark", "Change", "Trend", "Value", "Weight"].map((h, i) => (
+                  {["Position", "Quantity", "Mark", "Change", "Trend", "Value", "Weight", "Trade"].map((h, i) => (
                     <th key={h} className={`px-3 py-3 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)] ${i === 0 ? "text-left" : "text-right"}`}>
                       {h}
                     </th>
@@ -198,7 +250,7 @@ export function PortfolioView() {
                     <tr key={p.symbol} className="border-b hairline transition-colors last:border-0 hover:surface">
                       <td className="px-3 py-3.5">
                         <Link href={`/markets/${p.ticker.toLowerCase()}`} className="flex items-center gap-3">
-                          <AssetLogo logo={m?.logo} ticker={p.ticker} color={p.color} size={36} />
+                          <AssetLogo logo={p.logo ?? m?.logo} ticker={p.ticker} color={p.color} size={36} />
                           <span>
                             <span className="block text-sm font-medium">{p.ticker}</span>
                             <span className="block text-xs text-[var(--muted)]">{p.name}</span>
@@ -206,7 +258,11 @@ export function PortfolioView() {
                         </Link>
                       </td>
                       <td className="tnum px-3 py-3.5 text-right text-sm">{p.qty.toFixed(6)}</td>
-                      <td className="tnum px-3 py-3.5 text-right text-sm">{usd(p.price)}</td>
+                      <td className="tnum px-3 py-3.5 text-right text-sm">
+                        {p.currency === "TZS" && p.priceTzs
+                          ? `${Math.round(p.priceTzs).toLocaleString()} TZS`
+                          : usd(p.price)}
+                      </td>
                       <td className={`tnum px-3 py-3.5 text-right text-sm ${p.change >= 0 ? "text-[var(--color-up)]" : "text-[var(--color-down)]"}`}>
                         {p.change >= 0 ? "+" : ""}{p.change.toFixed(2)}%
                       </td>
@@ -217,6 +273,30 @@ export function PortfolioView() {
                       </td>
                       <td className="tnum px-3 py-3.5 text-right text-sm font-medium">{usd(p.value)}</td>
                       <td className="tnum px-3 py-3.5 text-right text-sm text-[var(--muted)]">{weight.toFixed(1)}%</td>
+                      {/*
+                        A book you can read should be a book you can act on.
+                        Every row was a link to the company's page and nothing
+                        else, so selling something meant finding it again
+                        through the markets list. Both sides go straight to
+                        the ticket, on the USDC side because that is the
+                        currency a wallet holds.
+                      */}
+                      <td className="px-3 py-3.5">
+                        <div className="flex justify-end gap-1.5">
+                          {(["buy", "sell"] as const).map((side) => (
+                            <Link
+                              key={side}
+                              href={`/markets/${p.ticker.toLowerCase()}?side=${side}&pay=usdc`}
+                              className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition-colors ${
+                                side === "buy"
+                                  ? "bg-[var(--fg)] text-[var(--bg)]"
+                                  : "border hairline hover:surface"}`}
+                            >
+                              {t(side === "buy" ? "Buy" : "Sell")}
+                            </Link>
+                          ))}
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}
@@ -229,10 +309,13 @@ export function PortfolioView() {
 
       {address && positions.length > 0 && <CostBasis address={address} />}
 
+      {address && <SelfCustodyOrders />}
+
       {pf && (
         <p className="tnum mt-6 text-xs text-[var(--muted)]">
           {pf.gas.toFixed(5)} ETH available for gas · balances read via scaledBalanceOf, so quantities
           already include the current B20 multiplier · marked at the live Chainlink price
+          {rate > 0 ? ` · 1 USDC ≈ ${Math.round(1 / rate).toLocaleString()} TZS` : ""}
           {pf.equity > 0 ? ` · ${compactUsd(pf.equity)} of equity exposure` : ""}
         </p>
       )}

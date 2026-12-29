@@ -3,9 +3,16 @@ import { Archivo, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { Providers } from "@/components/Providers";
 import { Nav } from "@/components/Nav";
+import { MarqueeKeeper } from "@/components/MarqueeKeeper";
 import { Footer } from "@/components/Footer";
 import { SiteMain } from "@/components/SiteMain";
+import { SiteOnly } from "@/components/SiteOnly";
 import { MobileTabs } from "@/components/MobileTabs";
+import { TradeFeed } from "@/components/TradeFeed";
+import { SafeArea } from "@/components/SafeArea";
+import { PullToRefresh } from "@/components/PullToRefresh";
+import { InstallPrompt } from "@/components/InstallPrompt";
+import { WalletSession } from "@/components/WalletSession";
 import { ThemeColor } from "@/components/ThemeColor";
 import { AppLaunch } from "@/components/AppLaunch";
 import { Haptics } from "@/components/Haptics";
@@ -114,11 +121,38 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <div id="site-chrome" className="safe-t fixed inset-x-0 top-0 z-50">
             <Nav />
           </div>
-          <SiteMain>{children}</SiteMain>
-          <Footer />
+          {/*
+            * The horizontal clip lives here, not on the root.
+            *
+            * Everything that can overflow sideways is inside this wrapper,
+            * and the tab bar below is its sibling — so the clip contains the
+            * page without ever becoming the containing block for the one
+            * element that has to stay pinned to the viewport.
+            */}
+          <div className="page-clip">
+            {/*
+              * The live trade feed, once, under the header on every page but
+              * home (see SiteMain), and never on a desk (see SiteOnly).
+              */}
+            <SiteMain feed={
+              <SiteOnly>
+                <div className="mx-auto w-full max-w-[1400px] px-4 pt-2.5 sm:px-8">
+                  <TradeFeed />
+                </div>
+              </SiteOnly>
+            }>
+              {children}
+            </SiteMain>
+            <Footer />
+          </div>
           <MobileTabs />
+          <SafeArea />
+          <PullToRefresh />
+          <InstallPrompt />
+          <WalletSession />
           <Haptics />
           <ThemeColor />
+          <MarqueeKeeper />
           <AppLaunch />
         </Providers>
       </body>

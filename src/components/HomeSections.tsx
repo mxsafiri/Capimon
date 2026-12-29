@@ -1,8 +1,12 @@
 "use client";
 
 import Link from "next/link";
+import { LiveBars } from "./LiveBars";
+import { Arrow } from "./icons/Arrow";
 import { motion } from "motion/react";
+import { useState } from "react";
 import { useDse } from "@/lib/useDse";
+import { haptic } from "@/lib/haptics";
 import { useMarkets } from "@/lib/useMarkets";
 import { Reveal, RevealWords } from "./Reveal";
 import { Odometer } from "./Odometer";
@@ -70,7 +74,7 @@ export function LiveBoard() {
               <h2 className="display mt-3 text-[clamp(1.65rem,4.6vw,3.6rem)]">{t("Everything, marked to the chain.")}</h2>
             </div>
             <Link href="/markets" className="rounded-full border hairline px-5 py-2.5 text-sm transition-colors hover:surface">
-              View all {data?.totals.assets ?? ""} markets →
+              View all {data?.totals.assets ?? ""} markets <Arrow />
             </Link>
           </div>
         </Reveal>
@@ -150,6 +154,130 @@ export function StatsBand() {
 
 /* ------------------------------------------------------------------ */
 
+/**
+ * Standing orders, said on the landing page.
+ *
+ * It belongs here rather than in the feature list because it is an answer to
+ * the objection most people actually have — not "is this safe" but "I will
+ * never remember to do it". Short, and on every screen size, since the phone
+ * is where somebody would set one up.
+ */
+export function AutoInvestBand() {
+  const { t } = useT();
+  const dse = useDse().filter((d) => d.status === "live" && d.price > 0);
+  const [cadence, setCadence] = useState<"daily" | "weekly" | "monthly">("monthly");
+  const [amount, setAmount] = useState(50_000);
+  const [pick, setPick] = useState(0);
+
+  const share = dse[pick % Math.max(1, dse.length)];
+  const perYear = cadence === "daily" ? 250 : cadence === "weekly" ? 52 : 12;
+
+  /*
+   * What the plan buys, at today's price.
+   *
+   * Priced from the live mark rather than a number written into the page:
+   * the whole promise is "a little, often, in a real share", and an
+   * illustration that cannot move is a brochure. Two hundred and fifty days
+   * for daily, because the exchange does not trade at weekends.
+   */
+  const shares = share ? (amount / share.price) : 0;
+  const yearly = amount * perYear;
+
+  const money = (n: number) => `${Math.round(n).toLocaleString()} TZS`;
+
+  return (
+    <section className="border-y hairline">
+      <div className="mx-auto grid max-w-[1400px] gap-8 px-5 py-12 sm:px-8 sm:py-16 lg:grid-cols-[1fr_minmax(360px,460px)] lg:items-center lg:gap-16">
+        <div className="max-w-xl">
+          <div className="eyebrow">{t("Automatic investing")}</div>
+          <h2 className="display mt-3 text-[clamp(1.5rem,4vw,2.6rem)]">
+            {t("Invest on payday, every payday.")}
+          </h2>
+          <p className="mt-3 text-[17px] leading-relaxed text-[var(--muted)]">
+            {t("Set an amount and a day, and CAPX buys for you — weekly or monthly, in any listed share. It spends only what is already in your account, and you can pause it whenever you like.")}
+          </p>
+          <Link href="/join"
+            className="mt-6 inline-block rounded-full bg-[var(--fg)] px-6 py-3 text-sm font-medium text-[var(--bg)] transition-transform active:scale-95">
+            {t("Open an account")}
+          </Link>
+        </div>
+
+        {/*
+          * The example, with the reader's hands on it.
+          *
+          * A fixed "50,000 TZS → CRDB" says what the feature is; letting
+          * somebody set their own amount and see it become a number of real
+          * shares at today's price says what it would do for them, which is
+          * the question they actually have.
+          */}
+        <div className="rounded-3xl border hairline p-5 sm:p-6">
+          <div className="flex items-center justify-between gap-3">
+            <div className="eyebrow">{t("Try it")}</div>
+            <div className="flex rounded-full surface p-0.5 text-[11px]">
+              {(["daily", "weekly", "monthly"] as const).map((c) => (
+                <button key={c} onClick={() => { haptic(); setCadence(c); }}
+                  className={`rounded-full px-2.5 py-1 font-medium transition-colors ${
+                    cadence === c ? "bg-[var(--bg)] shadow-sm" : "text-[var(--muted)]"
+                  }`}>
+                  {t(c === "daily" ? "Daily" : c === "weekly" ? "Weekly" : "Monthly")}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="tnum mt-4 text-[clamp(1.6rem,5vw,2.2rem)] font-medium leading-none tracking-[-0.04em]">
+            {money(amount)}
+            <span className="ml-2 text-[13px] font-normal text-[var(--muted)]">
+              {t(cadence === "daily" ? "every day" : cadence === "weekly" ? "every week" : "every month")}
+            </span>
+          </div>
+
+          <input
+            type="range" min={1000} max={500_000} step={1000}
+            value={amount}
+            onChange={(e) => setAmount(Number(e.target.value))}
+            aria-label={t("Amount each time")}
+            className="mt-4 w-full accent-[var(--color-accent)]"
+          />
+
+          <div className="mt-4 flex flex-wrap items-center gap-1.5">
+            {dse.slice(0, 5).map((d, i) => (
+              <button key={d.symbol} onClick={() => { haptic(); setPick(i); }}
+                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  share?.symbol === d.symbol ? "border-[var(--fg)] bg-[var(--fg)] text-[var(--bg)]" : "hairline hover:surface"
+                }`}>
+                {d.symbol}
+              </button>
+            ))}
+          </div>
+
+          <div className="mt-5 grid grid-cols-2 gap-px overflow-hidden rounded-2xl bg-[var(--border)]">
+            <div className="bg-[var(--bg)] px-4 py-3">
+              <div className="eyebrow leading-tight">{t("Each time")}</div>
+              <div className="tnum mt-1 text-lg font-medium">
+                {shares >= 1 ? shares.toFixed(2) : shares.toFixed(4)}
+                <span className="ml-1 text-[12px] font-normal text-[var(--muted)]">{share?.symbol ?? "—"}</span>
+              </div>
+            </div>
+            <div className="bg-[var(--bg)] px-4 py-3">
+              {/* Not truncated: "Invested in a y…" is a label that has given
+                  up. Two short words wrap; one long one gets cut. */}
+              <div className="eyebrow leading-tight">{t("In a year")}</div>
+              <div className="tnum mt-1 text-lg font-medium">{money(yearly)}</div>
+            </div>
+          </div>
+
+          <p className="mt-3 text-[11px] leading-relaxed text-[var(--muted)]">
+            {t("At today's price of")} {share ? money(share.price) : "—"} {t("a share. Fractions are fine — you never have to buy a whole one.")}
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+
 export function ClosingCTA() {
   const { t } = useT();
   const { data } = useMarkets();
@@ -179,23 +307,94 @@ export function ClosingCTA() {
           {/* The two markets as facts, not adjectives: what is live on each. */}
           <div className="mt-7 flex flex-wrap justify-center gap-2 text-[12px]">
             <span className="inline-flex items-center gap-2 rounded-full border hairline px-3.5 py-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-up)]" />
+              <LiveBars />
               {t("DSE")} · CRDB · {t("in shillings")}
             </span>
             <span className="inline-flex items-center gap-2 rounded-full border hairline px-3.5 py-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-up)]" />
+              <LiveBars />
               {t("US stocks")} · {data?.markets.length ?? 13} {t("names")} · {t("in dollars")}
             </span>
           </div>
           <div className="mt-9 flex flex-wrap justify-center gap-3">
-            <Link href="/markets/crdb" className="rounded-full bg-[var(--fg)] px-7 py-4 text-sm font-medium text-[var(--bg)] transition-transform hover:scale-[1.03] active:scale-95">
-              {t("Buy CRDB")} →
+            <Link href="/markets/crdb" className="group inline-flex items-center gap-2 rounded-full bg-[var(--fg)] px-7 py-4 text-sm font-medium text-[var(--bg)] transition-transform hover:scale-[1.03] active:scale-95">
+              {t("Buy CRDB")} <Arrow />
             </Link>
-            <Link href="/markets" className="rounded-full border hairline px-7 py-4 text-sm font-medium transition-colors hover:surface">
-              {t("Browse US stocks")} →
+            <Link href="/markets" className="group inline-flex items-center gap-2 rounded-full border hairline px-7 py-4 text-sm font-medium transition-colors hover:surface">
+              {t("Browse US stocks")} <Arrow />
             </Link>
           </div>
         </Reveal>
+      </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+
+const DEV_CURL = `curl -H "Authorization: Bearer $KEY" \\
+  ".../v1/markets/CRDB/history?days=90"
+
+{ "candles": [ { "t": 1764028800, "open": 420,
+    "high": 425, "low": 418, "close": 425,
+    "volume": 18400 }, … ],
+  "venue": "DSE", "currency": "TZS",
+  "source": "dse" }`;
+
+/**
+ * The API, on the page people actually land on.
+ *
+ * It existed only at /partners, which meant the one audience who would have
+ * recognised it on sight — somebody building something that needs Dar es
+ * Salaam prices — had to already know to go looking. The band leads with the
+ * part that costs them nothing, because the first question a developer has is
+ * not what it costs but whether the data is any good, and the answer to that
+ * is a response body rather than a sentence.
+ */
+export function DevelopersBand() {
+  const { t } = useT();
+  return (
+    <section className="border-y hairline">
+      <div className="mx-auto grid max-w-[1400px] gap-8 px-5 py-12 sm:px-8 sm:py-16 lg:grid-cols-[1fr_minmax(340px,440px)] lg:items-center lg:gap-16">
+        <div className="max-w-xl">
+          <div className="eyebrow">{t("Developers")}</div>
+          <h2 className="display mt-3 text-[clamp(1.5rem,4vw,2.6rem)]">
+            {t("The whole market, behind one key.")}
+          </h2>
+          <p className="mt-3 text-[17px] leading-relaxed text-[var(--muted)]">
+            {t("Dar es Salaam and US prices, candles with volume, what backs each security and what CAPX holds against what it owes — one REST API, the same data this page is drawn from. Build the shares into your own product, or just read the feed.")}
+          </p>
+          <p className="mt-3 text-[14px] leading-relaxed text-[var(--muted)]">
+            {t("Reading it is free and needs nobody's approval: a name and an email, and the key is in your inbox. Approval is for moving money.")}
+          </p>
+          <div className="mt-6 flex flex-wrap gap-3">
+            <Link href="/partners#apply"
+              className="group inline-flex items-center gap-2 rounded-full bg-[var(--fg)] px-6 py-3 text-sm font-medium text-[var(--bg)] transition-transform active:scale-95">
+              {t("Get a free test key")} <Arrow />
+            </Link>
+            <Link href="/partners/docs"
+              className="inline-flex items-center gap-2 rounded-full border hairline px-6 py-3 text-sm font-medium transition-colors hover:surface">
+              {t("API documentation")}
+            </Link>
+          </div>
+        </div>
+
+        {/* A response body rather than a feature list: it answers "is the
+            data real" in the only way that is checkable. */}
+        <div className="rounded-3xl border hairline p-5 sm:p-6">
+          <div className="flex items-center justify-between gap-3">
+            <div className="eyebrow">{t("Price history")}</div>
+            <span className="inline-flex items-center gap-2 rounded-full border hairline px-2.5 py-1 text-[11px]">
+              <LiveBars />
+              {t("live")}
+            </span>
+          </div>
+          <pre className="mt-4 overflow-x-auto text-[11.5px] leading-relaxed">
+{DEV_CURL}
+          </pre>
+          <p className="mt-4 text-[11px] leading-relaxed text-[var(--muted)]">
+            {t("Both boards in one list, each labelled with the currency it trades in. A DSE series is in shillings, one point per session the exchange printed; a US series is in dollars and total-return, so a split leaves no step in the line.")}
+          </p>
+        </div>
       </div>
     </section>
   );

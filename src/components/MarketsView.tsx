@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { useDse, matchesDse } from "@/lib/useDse";
 import { DseLogo } from "./DseLogo";
 import { KycPrompt } from "./KycPrompt";
+import { WalletLinkPrompt } from "./WalletLinkPrompt";
 import { useMarkets } from "@/lib/useMarkets";
 import { MarketTable } from "./MarketTable";
 import { AssetLogo } from "./AssetLogo";
@@ -65,7 +66,8 @@ export function MarketsView() {
               </span>
               <span className="block truncate text-[11px] leading-tight text-[var(--muted)]">{d.name}</span>
             </span>
-            <DseTag price={d.price} changePct={d.changePct} last={d.source === "oracle"} />
+            <DseTag price={d.price} changePct={d.changePct}
+              last={d.source === "oracle"} set={d.source === "capx"} />
           </Link>
         ))}
       </div>
@@ -84,7 +86,14 @@ export function MarketsView() {
         </div>
       </div>
 
-      <div className="mt-3"><KycPrompt /></div>
+      {/*
+        * One quiet line of life, above the lists rather than inside them.
+        *
+        * It sits where a reader's eye already passes on the way to the
+        * prices, and costs a line — a feed with its own panel would be a
+        * second thing competing with the market it is describing.
+        */}
+      <div className="mt-3 grid gap-2"><KycPrompt /><WalletLinkPrompt /></div>
 
       {error && (
         <div className="mt-3 rounded-xl border border-[var(--color-down)]/40 bg-[var(--color-down)]/5 px-4 py-3 text-sm text-[var(--color-down)]">
@@ -123,7 +132,13 @@ export function MarketsView() {
 
 
 /** The live DSE mark, so the card is not just a link to find out. */
-function DseTag({ price, changePct, last = false }: { price: number; changePct: number; last?: boolean }) {
+function DseTag({ price, changePct, last = false, set = false }: {
+  price: number; changePct: number;
+  /** The exchange is down and this is its last published price. */
+  last?: boolean;
+  /** CAPX set this price by hand, for a listing the exchange does not quote. */
+  set?: boolean;
+}) {
   if (!(price > 0)) return <div className="h-8 w-20 shrink-0 animate-pulse rounded surface" />;
   const d = { price, changePct };
   const up = d.changePct >= 0;
@@ -133,7 +148,10 @@ function DseTag({ price, changePct, last = false }: { price: number; changePct: 
         {d.price.toLocaleString("en-TZ", { maximumFractionDigits: 0 })}
         <span className="ml-1 text-[10px] font-normal text-[var(--muted)]">TZS</span>
       </div>
-      {last ? (
+      {set ? (
+        // No exchange quotes this, so there is no day's move to report.
+        <div className="text-[11px] text-[var(--muted)]">set by CAPX</div>
+      ) : last ? (
         // The exchange is down; this is the last published price, not a flat day.
         <div className="text-[11px] text-[#b45309]">last price</div>
       ) : (

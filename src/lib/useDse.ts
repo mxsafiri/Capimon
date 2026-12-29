@@ -10,9 +10,20 @@ import { useEffect, useState } from "react";
  */
 export type DseListing = {
   symbol: string; name: string; logo: string | null; status: string;
+  /** The share token's address on Base, for anyone who wants to check it. */
+  token?: string | null;
   price: number; changePct: number; tradeDate: string | null; feeBps: number;
-  /** "dse" when live from the exchange, "oracle" when the exchange is down. */
-  source?: "dse" | "oracle" | "none";
+  /**
+   * Where the shown price came from: "dse" live from the exchange, "oracle"
+   * the last published mark while the exchange is down, "capx" a price CAPX
+   * set by hand for a listing the exchange does not quote.
+   */
+  source?: "dse" | "oracle" | "capx" | "none";
+  /** "external": a token another issuer made, which CAPX buys and holds. */
+  kind?: "dse" | "external";
+  issuer?: string | null;
+  /** True while the venue does not buy back — an open IPO. */
+  buyOnly?: boolean;
   /** When the fallback price was published. */
   asOf?: string | null;
 };
@@ -33,8 +44,25 @@ export function useDse(): DseListing[] {
   const [list, setList] = useState<DseListing[]>(cache ?? []);
   useEffect(() => {
     let alive = true;
-    fetchList().then((l) => { if (alive) setList(l); });
-    return () => { alive = false; };
+    const load = () => { fetchList().then((l) => { if (alive) setList(l); }); };
+    load();
+
+    /*
+     * Refetched when the app is looked at again.
+     *
+     * The list was fetched once on mount and held in a module cache, which is
+     * right for a page someone opens and reads. An installed app is not that:
+     * it is suspended and resumed for days, and the shilling prices leading
+     * the ticker would be however old the last session left them.
+     */
+    const onVisible = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      alive = false;
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
   }, []);
   return list;
 }

@@ -3,7 +3,11 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { AssetMeta } from "./assets";
 
-export type Candle = { t: number; p: number; round: string };
+export type Candle = {
+  t: number; p: number; round?: string;
+  /** Present on market candles, absent on an oracle line. */
+  o?: number; h?: number; l?: number; c?: number; v?: number;
+};
 export type Market = AssetMeta & {
   logo: string | null;
   price: number; feedDecimals: number; updatedAt: number; roundId: string;
@@ -27,7 +31,15 @@ type Ctx = {
 
 const MarketsCtx = createContext<Ctx>({ data: null, ticks: {}, error: null, loading: true, refresh: () => {} });
 
-const POLL_MS = 10_000;
+/*
+ * Twenty seconds, not ten.
+ *
+ * The endpoint is now cached at the edge for fifteen, so polling faster than
+ * that mostly re-reads the same cached answer — it costs a request per reader
+ * and buys nothing. A share price that is twenty seconds old is still a live
+ * price; a bill for showing it is not.
+ */
+const POLL_MS = 20_000;
 
 export function MarketsProvider({ children, initial }: { children: React.ReactNode; initial?: Snapshot | null }) {
   const [data, setData] = useState<Snapshot | null>(initial ?? null);

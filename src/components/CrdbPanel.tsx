@@ -1,12 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { pollWhileVisible } from "@/lib/usePoll";
 import Link from "next/link";
 import { useCapimonAccount } from "@/lib/useCapimonAccount";
 import { useT } from "@/lib/i18n";
 import { haptic } from "@/lib/haptics";
+import { friendlyError } from "@/lib/friendlyError";
 import { NtzsIcon } from "./icons/Ntzs";
+import { UsdcIcon } from "./icons/Usdc";
 import { DseLogo } from "./DseLogo";
+import { AssetPicker } from "./AssetPicker";
+import { SelfCustodyTicket } from "./SelfCustodyTicket";
+import { useMarkets } from "@/lib/useMarkets";
+import { useVenues } from "@/lib/useVenues";
+import { useRouter } from "next/navigation";
 
 /**
  * Buying and selling a tokenised DSE share — CRDB first, now any listing.
@@ -24,6 +32,7 @@ type Market = {
   updatedAt: string | null; source: string | null;
   custodyShares: number; clientShares: number; availableShares: number;
   feeBps: number; tradable: boolean; haltReason: string | null;
+  kind?: "dse" | "external"; issuer?: string | null; buyOnly?: boolean;
 };
 type Dse = {
   price: number; live: number | null; close: number;
@@ -45,7 +54,28 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
   showHeader?: boolean;
 }) {
   const { t } = useT();
+  /*
+   * Where the share ends up.
+   *
+   * The same ticket, not a second one. A DSE share bought here is the same
+   * share at the same published price whichever way it settles; "account"
+   * writes a ledger row in shillings, "wallet" sends the token itself and is
+   * paid for in USDC, because that is what a wallet holds. Everything above
+   * this line — the company, the price, the fee — is shared, which is the
+   * point of keeping it here.
+   */
+  const [dest, setDest] = useState<"account" | "wallet">("account");
+  /** An amount carried over from the hero ticket, for the dollar side. */
+  const [handoff, setHandoff] = useState<string | null>(null);
   const { account, refresh } = useCapimonAccount();
+  const router = useRouter();
+  const { venues } = useVenues();
+  const { data: marketData } = useMarkets();
+  /* Tradeable venues first, the same ordering the dollar ticket uses. */
+  const picker = useMemo(() => {
+    const rank = (sym: string) => (venues[sym]?.tradeable ? 0 : 1);
+    return [...(marketData?.markets ?? [])].sort((a, b) => rank(a.symbol) - rank(b.symbol));
+  }, [marketData, venues]);
   const [data, setData] = useState<{ market: Market; dse: Dse } | null>(null);
   const [side, setSide] = useState<"buy" | "sell">("buy");
   const [raw, setRaw] = useState("");
@@ -74,6 +104,17 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
     // tab, and the prefill would silently not happen.
     const id = setTimeout(() => {
       if (q.get("side") === "sell") setSide("sell");
+      /* The hero ticket can hand over a currency as well as an amount, and
+         the currency decides which half of this panel opens. */
+      if (q.get("pay") === "usdc") {
+        setDest("wallet");
+        // The dollar ticket keeps its own field, so the amount has to be
+        // handed across rather than left in this one — otherwise choosing
+        // USDC in the hero arrived here with the currency set and the number
+        // silently dropped.
+        if (amt > 0) setHandoff(String(amt));
+        return;
+      }
       if (amt > 0) setRaw(String(Math.round(amt)));
     }, 0);
     return () => clearTimeout(id);
@@ -81,8 +122,8 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
 
   useEffect(() => {
     load();
-    const id = setInterval(load, 60_000);
-    return () => clearInterval(id);
+    const stop = pollWhileVisible(load, 60_000);
+    return () => stop();
   }, [load]);
 
   const m = data?.market;
@@ -91,6 +132,38 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
   const tzsBalance = account?.tzs ?? 0;
 
   const n = Number(raw.replace(/,/g, "")) || 0;
+
+  /*
+   * The currency switch, on the amount's own label row.
+   *
+   * It had a full-width bar of its own under the side tabs, which read as a
+   * decision of the same weight as buy-or-sell and cost two rows plus a
+   * caption. This is the shape the dollar ticket already uses — a small
+   * segmented control at the end of the "you spend" line — so the two
+   * tickets stop looking like different products.
+   *
+   * Rendered here and handed to whichever ticket is showing, because the
+   * amount field belongs to one of them and the switch has to sit beside it
+   * either way.
+   */
+  const currencySwitch = (
+    <span className="flex shrink-0 rounded-full surface p-0.5 normal-case tracking-normal">
+      {([
+        ["account", "TZS", <NtzsIcon key="n" className="h-3 w-3 rounded-full" />],
+        ["wallet", "USDC", <UsdcIcon key="u" className="h-3 w-3" />],
+      ] as const).map(([k, label, icon]) => (
+        <button
+          key={k}
+          onClick={() => { haptic(); setDest(k); setMsg(null); setRaw(""); }}
+          className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-medium transition-colors ${
+            dest === k ? "bg-[var(--bg)] shadow-sm" : "text-[var(--muted)]"}`}
+        >
+          {icon}
+          {label}
+        </button>
+      ))}
+    </span>
+  );
 
   /*
    * What the order will do, worked out the same way the server will.
@@ -120,8 +193,11 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
   const tooPoor = !!(side === "buy" && quote && quote.spend > tzsBalance);
   const tooFew = !!(side === "sell" && quote && quote.qty > held);
 
+  /* Buying needs a verified account; selling does not, so a holder is never
+     trapped by a verification that lapsed after they bought. */
+  const needsKyc = side === "buy" && !!account && account.user.kycStatus !== "approved";
   const blocked =
-    busy || !m?.tradable || !quote || !(quote.qty > 0) || tooMany || tooPoor || tooFew;
+    busy || !m?.tradable || !quote || !(quote.qty > 0) || tooMany || tooPoor || tooFew || needsKyc;
 
   async function submit() {
     if (!quote || blocked) return;
@@ -140,7 +216,7 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
       const d = await res.json();
       if (!d.ok) {
         haptic("error");
-        setMsg({ tone: "bad", text: d.error ?? "That order could not be placed." });
+        setMsg({ tone: "bad", text: friendlyError(d.error) ?? "That order could not be placed." });
       } else {
         haptic("success");
         setMsg({
@@ -197,12 +273,51 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
         </div>
       )}
 
+      {/*
+        * The same company selector the dollar ticket has.
+        *
+        * It was only ever rendered on the US pages, so somebody looking at
+        * CRDB had to go back to Markets to reach NMB — while a customer on
+        * NVIDIA could switch companies without leaving the ticket. The list
+        * is the same one either way: the shilling shares and the US names
+        * together, which is also the shortest way to show that both are here.
+        *
+        * Shown whether or not this panel draws its own header: on a
+        * security's page the header is drawn above by the intro, and that is
+        * exactly where somebody is most likely to want another company.
+        */}
+      {picker.length > 0 && (
+        <div className="mb-4">
+          <div className="eyebrow mb-2">{t("Company")}</div>
+          <AssetPicker
+            markets={picker}
+            venues={venues}
+            dseSelected={symbol}
+            onSelect={(ticker) => router.push(`/markets/${ticker.toLowerCase()}`)}
+          />
+        </div>
+      )}
+
       {m && !m.tradable && (
         <p className="mt-4 rounded-xl border border-[var(--color-down)]/40 bg-[var(--color-down)]/[0.06] px-3 py-2 text-[12px] text-[var(--color-down)]">
           {m.haltReason}
         </p>
       )}
 
+      {/*
+        * No sell side while the venue does not buy back.
+        *
+        * A tokenised IPO is subscription-only until allocation completes;
+        * offering a Sell tab that always refuses would be worse than saying
+        * plainly that selling opens later.
+        */}
+      {/* The page header carries this notice already; two of them is nagging. */}
+      {m?.buyOnly ? (showHeader ? (
+        <p className="mt-4 rounded-xl border border-[#b45309]/35 bg-[#b45309]/[0.06] px-3 py-2 text-[12px] leading-snug text-[var(--muted)]">
+          <span className="font-medium text-[var(--fg)]">{t("Buying only for now.")}</span>{" "}
+          {t("Selling opens when the offer closes and allocation completes.")}
+        </p>
+      ) : null) : (
       <div className="mt-5 grid grid-cols-2 gap-1 rounded-full surface p-1">
         {(["buy", "sell"] as const).map((s) => (
           <button
@@ -216,7 +331,35 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
           </button>
         ))}
       </div>
+      )}
 
+      {/*
+        * Which currency, which is also which destination.
+        *
+        * The two are the same choice today — shillings settle into a CAPX
+        * balance, dollars settle into the customer's own wallet — and
+        * currency is the half people actually perceive, so that is the half
+        * the control names. The line underneath says where the shares end up,
+        * because inferring it from a currency would be asking too much.
+        *
+        * Buried behind an "advanced" disclosure this would be a feature
+        * nobody finds; given its own page it would be a second desk. One row,
+        * under the side tabs, where the next decision belongs.
+        */}
+      {dest === "wallet" ? (
+        <SelfCustodyTicket
+          symbol={symbol}
+          side={side}
+          initialAmount={handoff}
+          currencySwitch={currencySwitch}
+          /* This panel only ever draws DSE listings, which are priced in
+             shillings — so a dollar shortfall here has a better answer than
+             "find more dollars". */
+          isLocal
+          onUseTzs={() => { setDest("account"); setRaw(""); }}
+        />
+      ) : (
+      <>
       {side === "sell" && (
         <div className="mt-3 flex gap-1 text-[11px]">
           {(["tzs", "shares"] as const).map((k) => (
@@ -234,9 +377,30 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
       )}
 
       <label className="mt-3 block">
-        <span className="eyebrow">
-          {t(side === "buy" ? "Spend (TZS)" : sellIn === "tzs" ? "Receive about (TZS)" : "Shares to sell")}
+        {/*
+          * What you hold, in the unit being typed.
+          *
+          * The percentage buttons below already work off the holding, but the
+          * holding itself was nowhere on the panel — so "50%" was half of a
+          * number the seller had to remember from another screen. Shown in
+          * whichever unit the field is asking for, because a shilling value
+          * answers "how much can I take out" and a share count answers "how
+          * much do I own", and the toggle is exactly that question.
+          */}
+        <span className="eyebrow flex items-center justify-between gap-2">
+          <span>{t(side === "buy" ? "Spend (TZS)" : sellIn === "tzs" ? "Receive about (TZS)" : "Shares to sell")}</span>
+          {currencySwitch}
         </span>
+        {side === "sell" && held > 0 && (
+          <span className="tnum mt-1 block text-right text-[11px] text-[var(--muted)]">
+            {t("You hold")}{" "}
+            <span className="text-[var(--fg)]">
+              {sellIn === "tzs"
+                ? `${Math.floor(held * price).toLocaleString()} TZS`
+                : `${fmtQty(held)} ${symbol}`}
+            </span>
+          </span>
+        )}
         <input
           inputMode="decimal"
           value={raw}
@@ -315,6 +479,19 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
           </Link>
         </div>
       )}
+      {needsKyc && (
+        <p className="mt-3 rounded-xl border border-[#b45309]/35 bg-[#b45309]/[0.06] px-3 py-2 text-[12px] leading-snug text-[var(--muted)]">
+          <span className="font-medium text-[var(--fg)]">
+            {t(account!.user.kycStatus === "pending" ? "Verification under review." : "Verify your identity to buy.")}
+          </span>{" "}
+          {account!.user.kycStatus === "pending"
+            ? t("You can buy as soon as it is approved. Selling stays open.")
+            : <>
+                {t("It takes a few minutes.")}{" "}
+                <Link href="/verify" className="underline underline-offset-2">{t("Verify now")}</Link>
+              </>}
+        </p>
+      )}
       {tooFew && <Warn>You hold {fmtQty(held)} {symbol}.</Warn>}
       {tooMany && m && (
         <Warn>
@@ -336,7 +513,11 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
           {msg.text}
         </p>
       )}
+      </>
+      )}
 
+      {/* Custody is the same fact whichever way the share is delivered, so
+          the footer belongs to both tickets. */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t hairline pt-3 text-[11px] text-[var(--muted)]">
         <span>
           {m ? `${fmtQty(m.availableShares)} of ${fmtQty(m.custodyShares)} shares available` : "—"}
@@ -346,8 +527,9 @@ export function CrdbPanel({ symbol = "CRDB", showHeader = true }: {
         </Link>
       </div>
       <p className="mt-2 text-[11px] leading-relaxed text-[var(--muted)]">
-        CAPX holds the shares and your balance is a claim on them. Settlement is in nTZS
-        against a custody position published on Base.
+        {m?.kind === "external"
+          ? `CAPX buys and holds ${m.issuer ? `${m.issuer}'s token` : "the token"}, and your balance is a claim on it. What CAPX holds is public on Base.`
+          : "CAPX holds the shares and your balance is a claim on them. Settlement is in nTZS against a custody position published on Base."}
       </p>
     </div>
   );

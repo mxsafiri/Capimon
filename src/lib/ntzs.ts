@@ -291,17 +291,93 @@ export async function createWithdrawal(input: { userId: string; quoteId: string;
  * key — and the docs point to "the full list in the API reference" without
  * publishing it. Read loosely because its shape is not written down anywhere.
  */
-export async function withdrawalBanks(): Promise<{ code: string; name: string }[]> {
-  const r = await call<unknown>("/api/v1/withdrawals/banks");
-  const list = Array.isArray(r) ? r
+/**
+ * Every bank a payout can reach.
+ *
+ * The docs say thirty-eight, by canonical FI code, with the list "in the API
+ * reference" — which does not carry it, and neither does the OpenAPI
+ * document. So the live endpoint is the only source, and when it answers with
+ * something unexpected the picker silently fell back to the three codes the
+ * prose happens to name. Three banks in a country with thirty-eight is a
+ * customer discovering at the worst moment that theirs is not there.
+ *
+ * Several shapes and several paths are tried, and whatever went wrong is
+ * returned rather than swallowed, so the desk can show it instead of an
+ * unexplained short list.
+ */
+export type BankLookup = {
+  banks: { code: string; name: string }[];
+  /** What each path answered, for the desk when the list comes back thin. */
+  tried: { path: string; outcome: string }[];
+  /**
+   * One catalogue entry, when nothing matched.
+   *
+   * The shape upstream returns is not documented beyond "object", so if the
+   * match finds nothing the honest thing is to show what it was matching
+   * against rather than guessing again in the dark.
+   */
+  sample?: Record<string, unknown> | null;
+};
+
+function readBankList(r: unknown): { code: string; name: string }[] {
+  const asList =
+    Array.isArray(r) ? r
     : Array.isArray((r as { banks?: unknown[] })?.banks) ? (r as { banks: unknown[] }).banks
-    : Array.isArray((r as { data?: unknown[] })?.data) ? (r as { data: unknown[] }).data : [];
-  return list.map((b) => {
+    : Array.isArray((r as { data?: unknown[] })?.data) ? (r as { data: unknown[] }).data
+    : Array.isArray((r as { institutions?: unknown[] })?.institutions) ? (r as { institutions: unknown[] }).institutions
+    : Array.isArray((r as { results?: unknown[] })?.results) ? (r as { results: unknown[] }).results
+    : [];
+
+  return asList.map((b) => {
     if (typeof b === "string") return { code: b, name: b };
     const o = b as Record<string, unknown>;
-    const code = String(o.code ?? o.bankCode ?? o.fiCode ?? o.id ?? "");
-    return { code, name: String(o.name ?? o.bankName ?? o.label ?? code) };
+    const code = String(o.code ?? o.bankCode ?? o.fiCode ?? o.fi_code ?? o.id ?? "").trim();
+    return { code, name: String(o.name ?? o.bankName ?? o.institutionName ?? o.label ?? code).trim() };
   }).filter((b) => b.code);
+}
+
+export async function withdrawalBanksDetailed(): Promise<BankLookup> {
+  const tried: BankLookup["tried"] = [];
+
+  /*
+   * These are tried in case one of them starts answering.
+   *
+   * None of them is documented. nTZS's own endpoint inventory — the docs
+   * page, the OpenAPI document and llms-full.txt all agree — lists no bank
+   * endpoint at all, so "full list in the API reference" describes something
+   * that is not there. The biller catalogue is not it either: it is bills,
+   * and reading banks out of it produced ECOWATER and GOFIBER.
+   *
+   * So the fallback list is the honest state of affairs until nTZS publish
+   * the codes, and the typed-code path is how somebody banks anywhere else.
+   */
+  for (const path of [
+    "/api/v1/withdrawals/banks",
+    "/api/v1/withdrawals/institutions",
+    "/api/v1/banks",
+  ]) {
+    try {
+      const r = await call<unknown>(path);
+      const banks = readBankList(r);
+      tried.push({
+        path,
+        outcome: banks.length
+          ? `${banks.length} banks`
+          : typeof r === "object" && r
+            ? `no list (keys: ${Object.keys(r).join(", ") || "none"})`
+            : "not a list",
+      });
+      if (banks.length) return { banks, tried };
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : "failed";
+      tried.push({ path, outcome: /<!DOCTYPE|<html/i.test(raw) ? "not an API route (HTML page)" : raw.slice(0, 120) });
+    }
+  }
+  return { banks: [], tried, sample: null };
+}
+
+export async function withdrawalBanks(): Promise<{ code: string; name: string }[]> {
+  return (await withdrawalBanksDetailed()).banks;
 }
 
 export async function getWithdrawal(id: string) {
@@ -321,6 +397,44 @@ export async function getDeposit(id: string) {
   return call<{ id: string; status: string; [k: string]: unknown }>(
     `/api/v1/deposits/${encodeURIComponent(id)}`,
   );
+}
+
+/**
+ * Confirms a bank transfer with the receipt the payer was given.
+ *
+ * A bank push is matched back to its deposit by the sending account, because
+ * the reference does not survive the rail: banks and Selcom wallets routinely
+ * drop the narration, so the one thing the customer was told to quote is the
+ * one thing that does not arrive. What is left is a statement sync, which
+ * nTZS describes as minutes rather than seconds, and a credit it cannot match
+ * at all goes to a person to resolve by hand.
+ *
+ * The receipt closes that. It is on the payer's own confirmation — SB1106Z92ST
+ * from a bank, 111610T7ZY from a Selcom wallet — and naming it identifies the
+ * credit exactly, so the mint happens in seconds instead of whenever the
+ * statement is read.
+ *
+ * Safe to repeat, which matters: `202 claim: not_found` means the money has
+ * simply not landed yet, and the only correct response is to ask again in a
+ * minute.
+ */
+export type DepositClaim = {
+  id: string;
+  /** credited | already_credited (200), or not_found (202). */
+  claim: "credited" | "already_credited" | "not_found";
+  status?: string;
+  message?: string;
+};
+
+export async function claimDeposit(id: string, receipt: string) {
+  return call<DepositClaim>(`/api/v1/deposits/${encodeURIComponent(id)}/claim`, {
+    method: "POST",
+    /* Not idempotency-keyed, deliberately. The endpoint is already safe to
+       repeat and keys a retry to one payment: a fresh key on every attempt
+       would be a new request each time, which is the opposite of what a
+       "retry in a minute" instruction wants. */
+    body: { receipt: receipt.replace(/\s+/g, "").toUpperCase() },
+  });
 }
 
 /* ----------------------------------------------------------------- swap -- */

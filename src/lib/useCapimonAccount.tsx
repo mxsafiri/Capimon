@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { pollWhileVisible } from "@/lib/usePoll";
 
 export type CustodialPosition = {
   symbol: string; ticker: string; name: string; color: string; logo: string | null;
@@ -12,7 +13,11 @@ export type CustodialPosition = {
 };
 
 export type CustodialAccount = {
-  user: { id: string; email: string; username: string | null; name: string | null; phone: string | null; avatar: string | null; ntzsUserId: string | null; kycStatus: string; nidaNumber: string | null };
+  user: { id: string; email: string; username: string | null; name: string | null; phone: string | null; avatar: string | null; ntzsUserId: string | null; kycStatus: string; nidaNumber: string | null;
+    /** Whether this account's trading is visible to other customers. */
+    shareActivity?: boolean;
+    /** How this session was opened: a password, or a signature from a wallet. */
+    via?: "password" | "wallet" };
   cash: number;
   /** Cost and return, derived from the prices every fill already recorded. */
   pnl?: { invested: number; unrealised: number; realised: number; unrealisedPct: number };
@@ -81,8 +86,8 @@ export function CapimonAccountProvider({ children }: { children: React.ReactNode
 
   useEffect(() => {
     const first = setTimeout(refresh, 0);
-    const id = setInterval(refresh, 30_000);
-    return () => { clearTimeout(first); clearInterval(id); };
+    const stop = pollWhileVisible(refresh, 30_000);
+    return () => { clearTimeout(first); stop(); };
   }, [refresh]);
 
   return (

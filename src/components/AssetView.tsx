@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
+import { Arrow } from "./icons/Arrow";
+import { Comments } from "./Comments";
 import { useEffect, useState } from "react";
 import type { AssetMeta } from "@/lib/assets";
-import { useMarket, useMarkets } from "@/lib/useMarkets";
+import { useMarket, useMarkets, type Candle } from "@/lib/useMarkets";
 import { PriceChart } from "./PriceChart";
 import { TradePanel } from "./TradePanel";
 import { CustodialTradePanel } from "./CustodialTradePanel";
@@ -15,6 +17,7 @@ import { AssetLogo } from "./AssetLogo";
 import { Reveal } from "./Reveal";
 import { compact, compactUsd, usd, short, ago } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { B20_ISSUER } from "@/lib/issuer";
 
 export function AssetView({ asset }: { asset: AssetMeta }) {
   const { t } = useT();
@@ -26,6 +29,39 @@ export function AssetView({ asset }: { asset: AssetMeta }) {
   const custodial = !isConnected && !!account;
   const { data, loading } = useMarkets();
   const [logo, setLogo] = useState<string | null>(null);
+
+  /*
+   * Real trades for the chart, the oracle line as the floor under it.
+   *
+   * `market.history` is the Chainlink round series — one price per print, no
+   * open, high, low or close, because a feed does not have those. The pool is
+   * where the price was actually made, so that is what the chart draws when
+   * it is available; the oracle line stays as the fallback, which is what the
+   * `?? market?.history` below is for.
+   *
+   * Refreshed on a timer because these candles are live trades and the last
+   * one is still forming. Left at a minute rather than seconds: the index is
+   * rate limited, and a chart that updates every few seconds is not worth
+   * being the reason it stops answering.
+   */
+  const [candles, setCandles] = useState<Candle[] | null>(null);
+  const [candleSource, setCandleSource] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      fetch(`/api/securities/${encodeURIComponent(asset.symbol.toLowerCase())}/history?days=30`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => {
+          if (!alive || !j?.ok || !Array.isArray(j.candles) || !j.candles.length) return;
+          setCandles(j.candles.map((c: Candle & { c?: number }) => ({ ...c, p: c.p ?? c.c ?? 0 })));
+          setCandleSource(j.source ?? null);
+        })
+        .catch(() => {});
+    };
+    load();
+    const id = setInterval(load, 60_000);
+    return () => { alive = false; clearInterval(id); };
+  }, [asset.symbol]);
 
   // The B20 contractURI carries the issuer's own logo as an inline data URI.
   useEffect(() => {
@@ -43,7 +79,7 @@ export function AssetView({ asset }: { asset: AssetMeta }) {
   return (
     <div className="mx-auto max-w-[1400px] px-4 pb-24 pt-3 sm:px-8 sm:pt-8">
       <Link href="/markets" className="text-[13px] text-[var(--muted)] transition-colors hover:text-[var(--fg)]">
-        ← {t("Markets")}
+        <Arrow dir="left" /> {t("Markets")}
       </Link>
 
       {/*
@@ -90,7 +126,13 @@ export function AssetView({ asset }: { asset: AssetMeta }) {
       <div className="mt-3 grid gap-3 sm:mt-8 sm:gap-6 lg:grid-cols-[1.7fr_1fr]">
         <Reveal className="lg:col-start-1 lg:row-start-1">
           <div className="rounded-2xl border hairline p-3 sm:rounded-3xl sm:p-7">
-            <PriceChart data={market?.history ?? []} color={up ? "var(--color-up)" : "var(--color-down)"} />
+            <PriceChart
+              data={candles ?? market?.history ?? []}
+              color={up ? "var(--color-up)" : "var(--color-down)"}
+              provenance={(n) => candleSource === "market"
+                ? `${n} candles from the deepest onchain pool · live trades`
+                : `${n} onchain prints · Chainlink feed on Base`}
+            />
           </div>
         </Reveal>
 
@@ -157,6 +199,42 @@ export function AssetView({ asset }: { asset: AssetMeta }) {
               which is applied to every share count shown.
             </p>
           </details>
+
+          {/*
+            Who actually holds the share, in the issuer's own words.
+
+            CAPX buys and holds these tokens and attests to nothing about
+            them; the custody underneath is somebody else's arrangement. A
+            person putting money into one is entitled to see whose, without
+            reading a ninety-page prospectus — and entitled to the two parts
+            of it that the marketing copy leaves out.
+          */}
+          <details className="group mt-3 rounded-2xl border hairline px-3.5 py-3">
+            <summary className="flex cursor-pointer list-none items-center justify-between text-[13px] font-medium">
+              {t("Issuer and custody")}
+              <span className="text-[var(--muted)] transition-transform group-open:rotate-45">+</span>
+            </summary>
+            <dl className="mt-3 space-y-2.5 text-sm">
+              <FactRow k={t("Issuer")} v={B20_ISSUER.spv} sub={B20_ISSUER.spvDetail} />
+              <FactRow k={t("Custodian")} v={B20_ISSUER.custodian} sub={B20_ISSUER.custodianDetail} />
+              <FactRow k={t("Shares held")} v={B20_ISSUER.custody} />
+              <FactRow k={t("Auditor")} v={B20_ISSUER.auditor} sub={B20_ISSUER.auditStatus} />
+              <FactRow k={t("Reconciliation")} v={B20_ISSUER.reconciliation} />
+              <FactRow k={t("Regulator")} v={B20_ISSUER.regulator} />
+            </dl>
+            <p className="mt-3 text-[11px] leading-relaxed text-[var(--muted)]">
+              {B20_ISSUER.caveat}
+            </p>
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--muted)]">
+              CAPX issues nothing here and makes no attestation about these shares. What CAPX
+              answers for is its own custody — every token it owes you, held and checked
+              continuously. <Link href="/proof" className="underline underline-offset-2 hover:text-[var(--fg)]">See the proof</Link>.
+            </p>
+            <a href={B20_ISSUER.prospectusUrl(asset.symbol)} target="_blank" rel="noreferrer"
+               className="mt-2 inline-block text-[11px] text-[var(--muted)] underline underline-offset-2 transition-colors hover:text-[var(--color-accent)]">
+              {t("Issuer prospectus")} ↗
+            </a>
+          </details>
         </div>
       </div>
 
@@ -166,6 +244,10 @@ export function AssetView({ asset }: { asset: AssetMeta }) {
         one tap away wherever you are on the page; above lg the ticket is
         already pinned beside the chart, so it would only be clutter.
       */}
+      {/* Below everything, including the peers: somebody who came to buy
+          should reach the ticket long before they reach an argument. */}
+      <Comments symbol={asset.symbol} />
+
       <div className="safe-b fixed inset-x-0 bottom-[4.25rem] z-40 px-4 lg:hidden">
         <a
           href="#ticket"
@@ -186,6 +268,19 @@ function Stat({ label, value, sub }: { label: string; value: string; sub: string
       <div className="eyebrow truncate">{label}</div>
       <div className="tnum mt-1 text-[15px] font-medium sm:text-lg">{value}</div>
       <div className="mt-0.5 truncate text-[10.5px] text-[var(--muted)]">{sub}</div>
+    </div>
+  );
+}
+
+/** A stated fact rather than an address: wraps, and carries a second line. */
+function FactRow({ k, v, sub }: { k: string; v: string; sub?: string }) {
+  return (
+    <div className="flex justify-between gap-4">
+      <dt className="shrink-0 text-[var(--muted)]">{k}</dt>
+      <dd className="min-w-0 text-right text-[13px]">
+        {v}
+        {sub && <div className="mt-0.5 text-[11px] leading-snug text-[var(--muted)]">{sub}</div>}
+      </dd>
     </div>
   );
 }

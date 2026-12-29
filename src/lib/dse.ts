@@ -79,10 +79,112 @@ async function dseFetch<T>(path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-/** The listed equities. Only this endpoint enumerates them; its prices are not used. */
+/**
+ * The securities to show a price for: everything CAPX lists, plus everything
+ * DSE last told us the market contains.
+ *
+ * The exchange publishes no "list the market" endpoint. The only one that
+ * enumerates anything is the live session feed, and outside a session it
+ * answers `success: false, "No data available.."` — so deriving the universe
+ * from it alone emptied the entire board every night, every weekend, every
+ * holiday, and in the morning before the session produced its first data.
+ * Not stale prices: no securities at all. The history endpoint had all of
+ * them the whole time; nothing was wrong with the prices, only with the list.
+ *
+ * So three sources, unioned, in decreasing order of how much they are ours:
+ *
+ *   1. The CAPX register. A security we list must appear whatever the
+ *      exchange is doing — the board is where customers look for it.
+ *   2. The live feed, when it has anything to say. Each non-empty answer is
+ *      written to capx.dse_universe, which is how source 3 gets filled.
+ *   3. What the feed last said, for the hours when it says nothing.
+ *
+ * A symbol surviving here is not a promise that it has a price. Each one is
+ * still quoted individually and a quote that cannot be built is dropped, so
+ * the cost of keeping a delisted symbol one session too long is one failed
+ * lookup, against a board that is simply blank.
+ */
 export async function dseUniverse(): Promise<string[]> {
-  const d = await dseFetch<{ data: { company: string }[] }>("/api/get/live/market/prices");
-  return (d.data ?? []).map((r) => r.company).filter(Boolean);
+  const [registered, live] = await Promise.all([
+    registeredSymbols(),
+    dseFetch<{ data: { company: string }[] }>("/api/get/live/market/prices")
+      .then((d) => (d.data ?? []).map((r) => r.company).filter(Boolean))
+      /* The exchange being unreachable must not empty the board either. */
+      .catch(() => [] as string[]),
+  ]);
+
+  if (live.length > 0) await rememberUniverse(live);
+  const published = live.length > 0 ? live : await lastPublishedUniverse();
+
+  return unionUniverse(registered, published);
+}
+
+/**
+ * The union, normalised and deduplicated.
+ *
+ * Separated from the fetching so the part with the rules in it can be tested
+ * without a database or a working exchange — which, given that the bug this
+ * replaces only showed itself when the exchange had nothing to say, is the
+ * condition that matters.
+ */
+export function unionUniverse(registered: string[], published: string[]): string[] {
+  const all = new Set<string>();
+  for (const s of [...registered, ...published]) {
+    const v = (s ?? "").trim().toUpperCase();
+    if (v) all.add(v);
+  }
+  return [...all].sort();
+}
+
+/** The DSE securities in CAPX's own register, token or no token. */
+async function registeredSymbols(): Promise<string[]> {
+  try {
+    const { db, dbConfigured, migrate } = await import("./db");
+    if (!dbConfigured) return [];
+    await migrate();
+    const rows = await db()<{ symbol: string }[]>`
+      select symbol from capx.securities
+       where coalesce(metadata->>'kind', 'dse') = 'dse'`;
+    return rows.map((r) => r.symbol);
+  } catch {
+    /* The board degrades to whatever the exchange says rather than failing. */
+    return [];
+  }
+}
+
+/** Keep the last non-empty answer, so the quiet hours have something to show. */
+async function rememberUniverse(symbols: string[]): Promise<void> {
+  try {
+    const { db, dbConfigured, migrate } = await import("./db");
+    if (!dbConfigured) return;
+    await migrate();
+    const clean = [...new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))];
+    if (!clean.length) return;
+    await db()`
+      insert into capx.dse_universe (symbol, seen_at)
+      select unnest(${clean}::text[]), now()
+      on conflict (symbol) do update set seen_at = now()`;
+  } catch {
+    /* A board that renders beats a board that throws because a write failed. */
+  }
+}
+
+/**
+ * What the feed last published. Nothing is expired here: a security does not
+ * stop existing because the market is shut, and a symbol that really is
+ * delisted falls away when its quote stops building.
+ */
+async function lastPublishedUniverse(): Promise<string[]> {
+  try {
+    const { db, dbConfigured, migrate } = await import("./db");
+    if (!dbConfigured) return [];
+    await migrate();
+    const rows = await db()<{ symbol: string }[]>`
+      select symbol from capx.dse_universe order by symbol`;
+    return rows.map((r) => r.symbol);
+  } catch {
+    return [];
+  }
 }
 
 /** The session DSE last printed, as an ISO date. */
@@ -235,6 +337,58 @@ export async function dseHistory(symbol: string, days = 180): Promise<DseCandle[
       .filter((c) => Number.isFinite(c.t))
       .sort((a, b) => a.t - b.t);
   } catch {
+    return [];
+  }
+}
+
+export type DseSession = {
+  /** The session this row belongs to, as an ISO date. */
+  day: string;
+  /** Shares that changed hands. */
+  volume: number;
+  /** Shillings that changed hands. */
+  turnoverTzs: number;
+  close: number;
+};
+
+/**
+ * How much of a security actually traded, session by session.
+ *
+ * The same endpoint the history chart reads, keeping the two columns the
+ * chart throws away. Volume is the one that answers "could this position be
+ * sold", and it is the only place the exchange says so.
+ *
+ * A row comes back for every session in the window, including the ones where
+ * the security did not trade: the previous close is carried forward and the
+ * volume is zero. Checked against the live feed, where all twenty-six listed
+ * equities returned a row per session over ninety days and four of them —
+ * EABL, USL, SWALA, YETU — were zero volume throughout.
+ *
+ * So there is deliberately no volume filter here, unlike dseHistory above,
+ * which drops rows without a closing price. A zero-volume session is not a
+ * blank row to tidy away; it is the exchange stating that nobody traded, and
+ * it is the single strongest piece of evidence the DSE publishes about
+ * whether a position could be sold. Filtering it out would measure the
+ * liquidity of the days that had some.
+ */
+export async function dseSessions(symbol: string, days = 90): Promise<DseSession[]> {
+  try {
+    const d = await dseFetch<{ success: boolean; data: Row[] }>(
+      `/api/get/market/prices/for/range/duration?security_code=${
+        encodeURIComponent(symbol.toUpperCase())}&days=${days}&class=EQUITY`,
+    );
+    return (d.data ?? [])
+      .map((r) => ({
+        day: String(r.trade_date).slice(0, 10),
+        volume: Number(r.volume ?? 0),
+        turnoverTzs: Number(r.turnover ?? 0),
+        close: Number(r.closing_price ?? 0),
+      }))
+      .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s.day))
+      .sort((a, b) => a.day.localeCompare(b.day));
+  } catch {
+    /* Unreadable is not empty. An empty array would read as "nothing trades",
+       which is the most alarming possible rendering of an outage. */
     return [];
   }
 }

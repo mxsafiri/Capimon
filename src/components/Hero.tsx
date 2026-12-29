@@ -1,5 +1,6 @@
 "use client";
 
+import { Arrow } from "./icons/Arrow";
 import Link from "next/link";
 import Image from "next/image";
 import { motion, useReducedMotion } from "motion/react";
@@ -73,7 +74,7 @@ export function Hero() {
             </motion.h2>
 
             <motion.p {...rise(0.15)} className="mt-7 max-w-md text-[15px] leading-relaxed text-[var(--muted)] sm:text-lg">
-              {t("Live today on the Dar es Salaam Stock Exchange and US markets, from one account. Built so every African exchange can follow.")}
+              {t("Invest locally and globally, 24/7. Live today on the Dar es Salaam Stock Exchange and US markets, from one account, and built so every African exchange can follow.")}
             </motion.p>
 
             {/* Where it runs, and where the rails are built to reach. */}
@@ -103,7 +104,7 @@ export function Hero() {
               <Link href="/markets"
                 className="group inline-flex items-center gap-2 rounded-lg bg-[var(--fg)] px-5 py-3 text-sm font-medium text-[var(--bg)] transition-opacity hover:opacity-85">
                 {t("Explore markets")}
-                <span className="transition-transform duration-300 group-hover:translate-x-1">→</span>
+                <Arrow />
               </Link>
               <Link href="/how-it-works" className="rounded-lg px-5 py-3 text-sm font-medium ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--surface)]">
                 {t("How it works")}
@@ -131,7 +132,7 @@ export function Hero() {
             <div className={`tnum mt-1 text-[12px] ${!crdbQ ? "text-[var(--muted)]" : crdbQ.changePct >= 0 ? "text-[var(--color-up)]" : "text-[var(--color-down)]"}`}>
               {crdbQ ? `${crdbQ.changePct >= 0 ? "▲" : "▼"} ${Math.abs(crdbQ.changePct).toFixed(2)}% · ` : ""}
               <span className="text-[var(--muted)]">{t("buy in shillings")}</span>{" "}
-              <span className="inline-block text-[var(--muted)] transition-transform group-hover:translate-x-0.5">→</span>
+              <Arrow className="text-[var(--muted)]" />
             </div>
           </Link>
           <div className="border-b hairline py-5 pl-4 lg:border-b-0 lg:border-r lg:px-6">

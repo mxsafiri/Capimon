@@ -1,5 +1,6 @@
 "use client";
 
+import { Arrow } from "./icons/Arrow";
 import { motion, useReducedMotion, useScroll, useTransform, type MotionValue } from "motion/react";
 import { useRef } from "react";
 import { useT } from "@/lib/i18n";
@@ -130,7 +131,7 @@ export function WelcomeScene() {
         >
           {/* Arrow over the words, both centred on the same line down the page. */}
           <span className="flex flex-col items-center gap-1.5">
-            <motion.span aria-hidden className="text-[15px] leading-none" animate={reduced ? undefined : { y: [0, 5, 0] }} transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}>↓</motion.span>
+            <motion.span aria-hidden className="text-[15px] leading-none" animate={reduced ? undefined : { y: [0, 5, 0] }} transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}><Arrow dir="down" className="!h-[0.9em]" /></motion.span>
             <span className="tracking-[0.02em]">{t("Scroll to explore")}</span>
           </span>
         </motion.div>

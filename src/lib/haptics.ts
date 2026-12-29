@@ -94,17 +94,44 @@ function isIosSafari() {
  * nothing rather than throwing, and nothing here blocks the action that
  * triggered it.
  */
-export function haptic(feel: Feel = "light") {
+export function haptic(feel: Feel = "light", opts: {
+  /**
+   * True when this comes from a drag rather than a tap.
+   *
+   * It decides which mechanism is even possible. The iOS switch haptic plays
+   * only inside a trusted `click`, and a drag produces none — but the call
+   * still *succeeds*, because clicking the hidden switch throws nothing
+   * whether or not the Taptic Engine answers. So a gesture asking for a
+   * haptic on iOS got silence and a return value saying it had worked, which
+   * is why pull-to-refresh felt like nothing for several attempts.
+   *
+   * Told that it is a gesture, iOS skips the switch it cannot use and goes
+   * straight to the sound, which is the only answer available there.
+   */
+  gesture?: boolean;
+} = {}) {
   try {
     if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
       navigator.vibrate(PATTERN[feel]);
       return;
     }
+    if (isIosSafari() && opts.gesture) {
+      if (tapSoundEnabled()) tick(feel);
+      return;
+    }
     if (isIosSafari()) {
-      // iOS 18 and up feel this. Older devices get the audio click only if
-      // the person asked for it.
+      /*
+       * iOS 18 and up feel the switch. Everything below it, and every
+       * gesture the switch cannot reach, gets the click instead.
+       *
+       * A drag is the case that forced this. The switch haptic plays only
+       * inside a trusted `click`, and a pull-to-refresh produces none — so
+       * on an iPhone the gesture had no feedback at all and no way to get
+       * any. The tick is sound rather than touch and is a poorer thing, but
+       * it is a real answer where there was none.
+       */
       const played = iosHaptic();
-      if (!played || (needsTapSound() && tapSoundEnabled())) tick();
+      if ((!played || needsTapSound()) && tapSoundEnabled()) tick(feel);
     }
   } catch {
     /* feedback is a courtesy; never let it interrupt the thing it accompanies */
@@ -117,9 +144,50 @@ export function haptic(feel: Feel = "light") {
 const SOUND_KEY = "capx-tap-sound";
 
 /** Whether the audio fallback is switched on. Off unless chosen. */
+/**
+ * Whether the audio tick plays.
+ *
+ * On by default, but only where it is the only feedback available: a phone
+ * that can vibrate already answers, and adding a sound to a device that has
+ * a Taptic Engine would be noise on top of a nicety. On an iPhone below iOS
+ * 18, or anywhere else with neither the Vibration API nor the switch haptic,
+ * this is the difference between a control that responds and one that seems
+ * broken.
+ *
+ * "Off" is remembered; nothing else is. Somebody who turns it off has said
+ * so, and the absence of an answer is not consent in either direction — so a
+ * device that needs it gets it, and one tap of a setting stops it forever.
+ */
 export function tapSoundEnabled() {
   if (typeof localStorage === "undefined") return false;
-  try { return localStorage.getItem(SOUND_KEY) === "on"; } catch { return false; }
+  try {
+    const stored = localStorage.getItem(SOUND_KEY);
+    if (stored === "off") return false;
+    if (stored === "on") return true;
+    /*
+     * Any iPhone, not only the ones with no haptic at all.
+     *
+     * iOS 18 can feel a button, through the switch control, and cannot feel a
+     * drag — the switch plays only inside a trusted click and a pull produces
+     * none. So "does this device need the sound" has two answers depending on
+     * what is being answered, and for gestures the answer on every iPhone is
+     * yes. `needsTapSound` still means what it always did, and still governs
+     * the button fallback, so a phone that can feel a tap does not also hear
+     * one.
+     */
+    return isIosSafari();
+  } catch { return false; }
+}
+
+/**
+ * Whether the tap-sound setting is worth showing this person.
+ *
+ * Any iPhone: either it has no haptic at all, or it has one that cannot
+ * answer a gesture. Everything else vibrates properly and does not need the
+ * switch explained to it.
+ */
+export function tapSoundRelevant() {
+  return isIosSafari();
 }
 
 export function setTapSound(on: boolean) {
@@ -145,24 +213,64 @@ export function needsTapSound() {
 
 let audio: AudioContext | null = null;
 
-function tick() {
+/**
+ * The pitch and weight of each click.
+ *
+ * The first version of this ran at 170Hz, which is a reasonable frequency for
+ * something you feel and a poor one for something a phone plays. A handset
+ * speaker is a few millimetres across and rolls off steeply below roughly
+ * 500Hz — so the click was being reproduced at a fraction of its intended
+ * level no matter what the gain said, which is why it was barely audible
+ * rather than merely quiet. Raising the volume alone would have pushed a
+ * frequency the speaker cannot move.
+ *
+ * These sit where a small speaker is efficient and the ear is most sensitive,
+ * kept under 40ms so they read as a click rather than a tone. The three
+ * weights differ in pitch rather than length, so "armed" and "done" are
+ * distinguishable without either becoming a noise.
+ */
+const CLICK: Record<Feel, { hz: number; peak: number; ms: number }> = {
+  light:   { hz: 780,  peak: 0.16, ms: 26 },
+  medium:  { hz: 920,  peak: 0.24, ms: 30 },
+  heavy:   { hz: 1040, peak: 0.30, ms: 34 },
+  success: { hz: 1180, peak: 0.24, ms: 30 },
+  warning: { hz: 640,  peak: 0.26, ms: 34 },
+  error:   { hz: 420,  peak: 0.30, ms: 42 },
+};
+
+function tick(feel: Feel = "light") {
   try {
     const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctx) return;
     audio ??= new Ctx();
+    // Safari suspends the context between gestures; a click that arrives
+    // while it is asleep is silent no matter how loud it was asked to be.
     if (audio.state === "suspended") void audio.resume();
 
+    const { hz, peak, ms } = CLICK[feel];
     const now = audio.currentTime;
     const osc = audio.createOscillator();
     const gain = audio.createGain();
-    // Short and low, so it reads as a click rather than a beep.
-    osc.frequency.value = 170;
+
+    /*
+     * Triangle rather than sine: it carries odd harmonics above the
+     * fundamental, which a small speaker reproduces far better than the
+     * fundamental itself. The click keeps its pitch and gains the edge that
+     * makes it audible over a room.
+     */
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(hz, now);
+    // A short downward slide, which is what makes a click sound struck
+    // rather than switched on.
+    osc.frequency.exponentialRampToValueAtTime(hz * 0.72, now + ms / 1000);
+
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.05, now + 0.004);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.035);
+    gain.gain.exponentialRampToValueAtTime(peak, now + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + ms / 1000);
+
     osc.connect(gain).connect(audio.destination);
     osc.start(now);
-    osc.stop(now + 0.04);
+    osc.stop(now + ms / 1000 + 0.01);
   } catch {
     /* a courtesy, never a failure */
   }

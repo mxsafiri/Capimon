@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { db, dbConfigured, migrate } from "@/lib/db";
+import { db, dbConfigured, dbHost, migrate } from "@/lib/db";
 import { ntzsConfigured, ntzsLiveMode, getSwapRate } from "@/lib/ntzs";
 import { treasuryConfigured, treasuryAddress, treasuryDiagnosis } from "@/lib/treasury";
 import { feeEnabled, FEE_BPS } from "@/lib/fees";
 import { checkSolvency } from "@/lib/solvency";
 import { capabilities, collectionRoute } from "@/lib/omnibus";
+import { dseCustodyConfigured, csdSettings, csdHost } from "@/lib/dseCustody";
 
 export const dynamic = "force-dynamic";
 
@@ -15,7 +16,7 @@ export const dynamic = "force-dynamic";
  */
 export async function GET() {
   const checks: Record<string, unknown> = {
-    database: { configured: dbConfigured, reachable: null as boolean | null, error: null as string | null },
+    database: { configured: dbConfigured, host: dbHost(), reachable: null as boolean | null, error: null as string | null },
     ntzs: { configured: ntzsConfigured, liveMode: ntzsLiveMode, rateAvailable: null as boolean | null, error: null as string | null },
     treasury: {
       configured: treasuryConfigured,
@@ -25,6 +26,25 @@ export async function GET() {
       gasEth: null as number | null,
     },
     fee: { enabled: feeEnabled, bps: FEE_BPS },
+    /*
+     * The exchange's CSD: configured, and separately whether it answers.
+     *
+     * The two came apart badly. For two days the same credentials returned
+     * a token from a laptop and `4000 Invalid request` in production, and
+     * there was no way to tell from outside whether a variable was missing,
+     * stale, or whether DSE were down — so the reconciliation panel's error
+     * got read as an outage at their end when it was ours. `vercel env
+     * pull` cannot settle it either: it returns encrypted values as empty
+     * strings, so a local diff shows every variable blank regardless.
+     */
+    csd: {
+      configured: dseCustodyConfigured,
+      settings: csdSettings(),
+      host: csdHost(),
+      /** Whether this deployment's credentials actually get a token. */
+      tokenWorks: null as boolean | null,
+      error: null as string | null,
+    },
   };
 
   if (dbConfigured) {
@@ -32,9 +52,9 @@ export async function GET() {
       await migrate();
       const rows = await db()<{ n: string }[]>`
         select count(*)::text as n from information_schema.tables where table_schema = 'capx'`;
-      checks.database = { configured: true, reachable: true, tables: Number(rows[0]?.n ?? 0), error: null };
+      checks.database = { configured: true, host: dbHost(), reachable: true, tables: Number(rows[0]?.n ?? 0), error: null };
     } catch (e) {
-      checks.database = { configured: true, reachable: false, error: e instanceof Error ? e.message.split("\n")[0] : "unreachable" };
+      checks.database = { configured: true, host: dbHost(), reachable: false, error: e instanceof Error ? e.message.split("\n")[0] : "unreachable" };
     }
   }
 
@@ -64,6 +84,26 @@ export async function GET() {
       const { formatUnits } = await import("viem");
       const usdc = Number(formatUnits(raw as bigint, 6));
       t.usdc = usdc;
+
+      /*
+       * The earning half of the float, and whether it could be read.
+       *
+       * `usdc` above is only what is on the address. If idle dollars have been
+       * supplied to Aave they are still the treasury's and still back client
+       * balances, so a reader comparing this page against the book needs both
+       * numbers — and needs to know when the position was unreadable rather
+       * than empty, which is a different thing and looks identical.
+       */
+      const { aavePosition, yieldEnabled, BUFFER_USDC } = await import("@/lib/aaveYield");
+      const lent = await aavePosition();
+      t.yield = {
+        enabled: yieldEnabled,
+        bufferUsdc: BUFFER_USDC,
+        suppliedUsdc: lent?.supplied ?? 0,
+        hubLiquidityUsdc: lent?.liquidity ?? null,
+        unreadable: lent === null,
+        totalUsdc: usdc + (lent?.supplied ?? 0),
+      };
     } catch {
       /* the address still reports */
     }
@@ -159,6 +199,37 @@ export async function GET() {
    * Side, size and outcome are enough to see what a trade thought it was doing;
    * no customer appears here.
    */
+  /*
+   * Securities whose price could not be read.
+   *
+   * A feed that answers nothing reports a price of zero, and zero flows
+   * everywhere quietly: the market page shows a dash, the oracle bound in
+   * executeBuy compares against it and refuses every order, and nothing
+   * anywhere says why. Adding ANTc surfaced exactly this — the address in
+   * Chainlink's directory is the access-controlled aggregator, which reverts
+   * with "No access" when it is reached through Multicall3, and the one to
+   * use is the proxy listed beside it. Both look equally plausible in a
+   * config file.
+   *
+   * So the symptom is named here rather than left to be noticed by a
+   * customer who cannot buy something.
+   */
+  try {
+    const { getMarkets } = await import("@/lib/markets");
+    const ms = await getMarkets({ depth: 1 });
+    const unpriced = ms.filter((m) => !(m.price > 0)).map((m) => m.symbol);
+    checks.prices = {
+      assets: ms.length,
+      unpriced,
+      ok: unpriced.length === 0,
+      ...(unpriced.length
+        ? { note: "A zero price means the Chainlink feed for that symbol could not be read — "
+               + "check the feed address is the proxy, not the access-controlled aggregator. "
+               + "Orders in these securities will be refused until it is fixed." }
+        : {}),
+    };
+  } catch { /* not fatal */ }
+
   if (dbConfigured) {
     try {
       const rows = await db()<{ side: string; symbol: string; usdc_amount: string | null;
@@ -172,6 +243,33 @@ export async function GET() {
   }
 
   const ready = dbConfigured && ntzsConfigured && treasuryConfigured;
+  if (dseCustodyConfigured) {
+    /*
+     * Asked, not assumed. "The variables are present" and "the exchange
+     * accepts them" are different problems with different fixes, and the
+     * whole point of this block is that they looked identical from outside.
+     *
+     * A failure here is summarised, never quoted: a gateway's error page is
+     * four screens of HTML, and describeCsdFailure already reduces it to a
+     * line. It costs one token request per health check, which their own
+     * expiry (471,599s) makes cheap.
+     */
+    const c = checks.csd as Record<string, unknown>;
+    try {
+      const { probeToken } = await import("@/lib/dseCustody");
+      await probeToken();
+      c.tokenWorks = true;
+    } catch (e) {
+      c.tokenWorks = false;
+      try {
+        const { describeCsdFailure } = await import("@/lib/dseCustody");
+        c.error = describeCsdFailure(e);
+      } catch {
+        c.error = e instanceof Error ? e.message : "token request failed";
+      }
+    }
+  }
+
   return NextResponse.json(
     {
       ok: true,
