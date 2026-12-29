@@ -3,21 +3,21 @@
 import { useEffect, useState } from "react";
 
 /**
- * The viewport, and the height of the sticky header above it.
+ * The viewport, and the room the floating bar takes at its top.
  *
- * Pinned scenes sit just under the header rather than behind it, so they need
- * its height — which changes with the tapes it shows at each width.
+ * The header is fixed and overlays the page, and its height changes as the
+ * strip folds away — measuring it would resize every pinned scene mid-scroll.
+ * Pinned scenes reserve the floating bar's height instead, which is fixed.
  */
 export function useStage() {
-  const [s, setS] = useState({ w: 1440, h: 900, chrome: 0 });
+  const [s, setS] = useState({ w: 1440, h: 900 });
   useEffect(() => {
-    const el = document.getElementById("site-chrome");
-    const measure = () => setS({ w: window.innerWidth, h: window.innerHeight, chrome: el?.offsetHeight ?? 0 });
+    const measure = () => setS({ w: window.innerWidth, h: window.innerHeight });
     measure();
-    const ro = el ? new ResizeObserver(measure) : null;
-    if (el && ro) ro.observe(el);
     window.addEventListener("resize", measure);
-    return () => { ro?.disconnect(); window.removeEventListener("resize", measure); };
+    return () => window.removeEventListener("resize", measure);
   }, []);
-  return s;
+  // The capsule: 52px tall from 8px down on a phone, 60px from 12px above that.
+  const chrome = s.w < 640 ? 68 : 84;
+  return { ...s, chrome };
 }

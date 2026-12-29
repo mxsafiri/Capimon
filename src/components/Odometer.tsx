@@ -1,7 +1,7 @@
 "use client";
 
 import { motion, useInView, useReducedMotion } from "motion/react";
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * A number that rolls into place, one wheel per digit.
@@ -11,16 +11,28 @@ import { useRef } from "react";
  * Anything that is not a digit — currency signs, separators, units — stands
  * still. A live update turns only the wheels whose digit changed.
  */
-export function Odometer({ value, className = "", stagger = 0.11 }: { value: string; className?: string; stagger?: number }) {
+export function Odometer({ value, className = "", stagger = 0.11, live = false }: {
+  value: string; className?: string; stagger?: number;
+  /** Turn at once, without waiting to be scrolled to — for figures in fixed chrome. */
+  live?: boolean;
+}) {
   const ref = useRef<HTMLSpanElement>(null);
   const seen = useInView(ref, { once: true, margin: "-15% 0px -15% 0px" });
   const reduced = useReducedMotion() ?? false;
   /*
    * No timer fallback: a timer would settle the wheels before the reader ever
    * reaches them, which is the whole effect gone. Without an observer at all
-   * (very old browsers) the figure is simply shown.
+   * (very old browsers) the figure is simply shown — decided after mount, so
+   * the server's markup and the first client render agree.
    */
-  const on = seen || typeof IntersectionObserver === "undefined";
+  const [noObserver, setNoObserver] = useState(false);
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") {
+      const id = setTimeout(() => setNoObserver(true), 0);
+      return () => clearTimeout(id);
+    }
+  }, []);
+  const on = live || seen || noObserver;
 
   const chars = [...value];
   let d = 0;

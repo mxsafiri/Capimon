@@ -4,8 +4,7 @@ import "./globals.css";
 import { Providers } from "@/components/Providers";
 import { Nav } from "@/components/Nav";
 import { Footer } from "@/components/Footer";
-import { TickerTape } from "@/components/TickerTape";
-import { DseTape } from "@/components/DseTape";
+import { SiteMain } from "@/components/SiteMain";
 import { MobileTabs } from "@/components/MobileTabs";
 import { ThemeColor } from "@/components/ThemeColor";
 import { AppLaunch } from "@/components/AppLaunch";
@@ -108,15 +107,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body>
         <Providers>
-          <div id="site-chrome" className="safe-t sticky top-0 z-50 bg-[var(--bg)]">
-            {/* The full DSE board, from tablets up. On a phone two tapes ate the
-                top of the screen; the main ticker already leads with the
-                listings CAPX trades. */}
-            <div className="hidden sm:block"><DseTape /></div>
-            <TickerTape />
+          {/* Fixed and overlaid: the strip, then the bar (see Nav). */}
+          <div id="site-chrome" className="safe-t fixed inset-x-0 top-0 z-50">
             <Nav />
           </div>
-          <main className="safe-x">{children}</main>
+          <SiteMain>{children}</SiteMain>
           <Footer />
           <MobileTabs />
           <Haptics />

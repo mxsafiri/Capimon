@@ -27,7 +27,9 @@ export function WelcomeScene() {
   const ref = useRef<HTMLElement>(null);
   const reduced = useReducedMotion() ?? false;
   const { t } = useT();
-  const { w, h, chrome } = useStage();
+  // The film runs under the bar, edge to edge: the stage is the whole screen.
+  const { w, h } = useStage();
+  const chrome = 0;
   const { scrollYProgress } = useScroll({ target: ref, offset: ["start start", "end end"] });
 
   const narrow = w < 768;
