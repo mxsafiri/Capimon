@@ -9,7 +9,8 @@ import { useStage } from "@/lib/useStage";
 /**
  * The opening scene: Dar es Salaam, then the market.
  *
- * The page arrives on the skyline seen from the harbour, full bleed and moving.
+ * The page arrives on the skyline seen from the harbour, full bleed: a time
+ * lapse that carries the city from day to night and back as it loops.
  * Scrolling does not leave it — the stage is pinned while the film draws in to
  * a card at the centre of a quiet page, the welcome line parts around it, and
  * the card rises from the waterline to the aerial view of the port. Only then
@@ -80,15 +81,19 @@ export function WelcomeScene() {
           <motion.video
             className="absolute inset-0 h-full w-full object-cover"
             style={{ scale: filmScale }}
-            src="/home/dar-skyline.mp4"
-            poster="/home/dar-skyline.jpg"
+            poster="/home/dar-timelapse.jpg"
             autoPlay={!reduced}
             muted
             loop
             playsInline
             preload="auto"
             aria-hidden
-          />
+          >
+            {/* The harbour from day into night and back, a seamless loop.
+                Phones get the 720p cut: half the bytes, the same picture. */}
+            <source src="/home/dar-timelapse-720.mp4" type="video/mp4" media="(max-width: 767px)" />
+            <source src="/home/dar-timelapse.mp4" type="video/mp4" />
+          </motion.video>
           {/* The rise: from the waterline to above the port. */}
           <motion.img
             src="/home/dar-aerial.jpg"
