@@ -1,19 +1,21 @@
 "use client";
 
 import Link from "next/link";
-import { motion, useScroll, useTransform } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { motion } from "motion/react";
+import { useEffect, useState } from "react";
 import { useDse, type DseListing } from "@/lib/useDse";
 import { DseLogo } from "./DseLogo";
 import type { Candle } from "@/lib/useMarkets";
 import { useMarkets } from "@/lib/useMarkets";
 import { Reveal, RevealWords } from "./Reveal";
 import { Counter } from "./Counter";
+import { Odometer } from "./Odometer";
+import { useStage } from "@/lib/useStage";
 import { Marquee } from "./Marquee";
 import { MarketTable } from "./MarketTable";
 import { Sparkline } from "./Sparkline";
 import { AssetLogo } from "./AssetLogo";
-import { compactUsd, compact } from "@/lib/format";
+import { compactUsd } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import { TAGLINE } from "./Logo";
 
@@ -353,68 +355,67 @@ export function LiveBoard() {
 
 /* ------------------------------------------------------------------ */
 
-/** Scroll-pinned numbers pulled from the same live snapshot as everything else. */
+/**
+ * The figures, each rolling into place as it is reached.
+ *
+ * The claim holds still on the left while the numbers pass on the right, one
+ * to a row, and every digit turns like a counter wheel when its row arrives.
+ * All of them come from the same live snapshot as the rest of the page.
+ */
 export function StatsBand() {
   const { t } = useT();
-  const ref = useRef<HTMLElement>(null);
-  const { scrollYProgress } = useScroll({ target: ref, offset: ["start end", "end start"] });
-  const x = useTransform(scrollYProgress, [0, 1], ["4%", "-4%"]);
   const { data } = useMarkets();
+  const dse = useDse().filter((d) => d.status === "live");
+  const { chrome } = useStage();
 
-  const totalSupply = (data?.markets ?? []).reduce((s, m) => s + m.supply, 0);
-  const rounds = (data?.markets ?? []).reduce((s, m) => s + m.history.length, 0);
+  const markets = data?.markets ?? [];
+  const rounds = markets.reduce((s, m) => s + m.history.length, 0);
+  const rows: { value: string; label: string; sub: string }[] = [
+    { value: String(markets.length + dse.length), label: t("Assets on CAPX"), sub: t("DSE listings and US shares") },
+    { value: compactUsd(data?.totals.tvl ?? 0), label: t("Onchain value"), sub: t("supply × live mark") },
+    { value: rounds.toLocaleString("en-US"), label: t("Oracle rounds read"), sub: t("this snapshot") },
+    { value: "~2s", label: t("Settlement"), sub: t("block time on Base") },
+  ];
 
   return (
-    <section ref={ref} className="overflow-hidden py-14 sm:py-24 lg:py-32">
-      <div className="mx-auto max-w-[1400px] px-5 sm:px-8">
-        <Reveal>
-          <h2 className="display max-w-3xl text-[clamp(1.65rem,5vw,4.2rem)]">
-            <RevealWords text="CAPX is building the rails" />{" "}
-            <span className="contra text-[var(--muted)]">
-              <RevealWords text="for the next market." delay={0.12} />
-            </span>
-          </h2>
-        </Reveal>
-      </div>
+    <section className="mx-auto max-w-[1400px] px-5 py-14 sm:px-8 sm:py-24 lg:py-32">
+      <div className="grid gap-10 md:grid-cols-[0.9fr_1.1fr] md:gap-16">
+        <div>
+          <div className="md:sticky" style={{ top: chrome + 48 }}>
+            <Reveal>
+              <h2 className="display max-w-xl text-[clamp(1.65rem,3.6vw,3.4rem)]">
+                <RevealWords text={t("CAPX is building the rails")} />{" "}
+                <span className="contra text-[var(--muted)]">
+                  <RevealWords text={t("for the next market.")} delay={0.12} />
+                </span>
+              </h2>
+            </Reveal>
+          </div>
+        </div>
 
-      {/* Phones: stacked figures with rules, which reads far better than a
-          horizontal rail you cannot see the end of. */}
-      <div className="mt-10 px-5 sm:hidden">
-        <StackedStat label={t("Onchain value")} value={<Counter value={data?.totals.tvl ?? 0} format={compactUsd} />} sub="supply × Chainlink mark" />
-        <StackedStat label="Share-equivalents" value={<Counter value={totalSupply} format={(n) => compact(n, 1)} />} sub="multiplier-adjusted" />
-        <StackedStat label={t("Oracle rounds read")} value={<Counter value={rounds} format={(n) => Math.round(n).toLocaleString()} />} sub="this snapshot" />
-        <StackedStat label="Settlement" value="~2s" sub="block time" />
+        <div>
+          {rows.map((r) => (
+            <motion.div key={r.label}
+              initial={{ opacity: 0, y: 40 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, margin: "-10% 0px -10% 0px" }}
+              transition={{ duration: 0.8, ease: [0.16, 1, 0.3, 1] }}
+            >
+              <div className="flex items-end justify-between gap-6 border-b hairline py-10 md:py-14 lg:py-16">
+                <Odometer
+                  value={r.value}
+                  className="font-[family-name:var(--font-display)] text-[clamp(3.2rem,8vw,7.5rem)] font-medium tracking-[-0.05em]"
+                />
+                <div className="pb-2 text-right">
+                  <div className="text-[15px] leading-tight">{r.label}</div>
+                  <div className="mt-1 text-[12px] text-[var(--muted)]">{r.sub}</div>
+                </div>
+              </div>
+            </motion.div>
+          ))}
+        </div>
       </div>
-
-      <motion.div style={{ x }} className="mt-16 hidden gap-4 px-5 sm:flex sm:px-8">
-        <BigStat label={t("Onchain value")} value={<Counter value={data?.totals.tvl ?? 0} format={compactUsd} />} sub="supply × Chainlink mark" />
-        <BigStat label="Share-equivalents" value={<Counter value={totalSupply} format={(n) => compact(n, 1)} />} sub="multiplier-adjusted" />
-        <BigStat label={t("Oracle rounds read")} value={<Counter value={rounds} format={(n) => Math.round(n).toLocaleString()} />} sub="this snapshot" />
-        <BigStat label="Settlement" value="~2s" sub="block time" />
-      </motion.div>
     </section>
-  );
-}
-
-function StackedStat({ label, value, sub }: { label: string; value: React.ReactNode; sub: string }) {
-  return (
-    <div className="flex items-baseline justify-between gap-4 border-b hairline py-6 first:border-t">
-      <div className="tnum text-[clamp(2.2rem,13vw,3.4rem)] font-medium leading-none tracking-tight">{value}</div>
-      <div className="max-w-[42%] text-right">
-        <div className="text-[15px] leading-tight">{label}</div>
-        <div className="mt-1 text-[11px] text-[var(--muted)]">{sub}</div>
-      </div>
-    </div>
-  );
-}
-
-function BigStat({ label, value, sub }: { label: string; value: React.ReactNode; sub: string }) {
-  return (
-    <div className="min-w-[240px] flex-1 rounded-3xl border hairline p-7">
-      <div className="eyebrow">{label}</div>
-      <div className="tnum mt-4 text-[clamp(1.9rem,3.4vw,3rem)] font-medium tracking-tight">{value}</div>
-      <div className="mt-2 text-xs text-[var(--muted)]">{sub}</div>
-    </div>
   );
 }
 

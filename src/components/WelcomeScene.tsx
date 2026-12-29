@@ -1,8 +1,9 @@
 "use client";
 
 import { motion, useReducedMotion, useScroll, useTransform, type MotionValue } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { useRef } from "react";
 import { useT } from "@/lib/i18n";
+import { useStage } from "@/lib/useStage";
 
 /**
  * The opening scene: Dar es Salaam, then the market.
@@ -21,20 +22,6 @@ import { useT } from "@/lib/i18n";
 /** Smooth in and out, so each stage settles rather than stops. */
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
-function useStage() {
-  const [s, setS] = useState({ w: 1440, h: 900, chrome: 0 });
-  useEffect(() => {
-    const chromeEl = document.getElementById("site-chrome");
-    const measure = () =>
-      setS({ w: window.innerWidth, h: window.innerHeight, chrome: chromeEl?.offsetHeight ?? 0 });
-    measure();
-    const ro = chromeEl ? new ResizeObserver(measure) : null;
-    if (chromeEl && ro) ro.observe(chromeEl);
-    window.addEventListener("resize", measure);
-    return () => { ro?.disconnect(); window.removeEventListener("resize", measure); };
-  }, []);
-  return s;
-}
 
 export function WelcomeScene() {
   const ref = useRef<HTMLElement>(null);

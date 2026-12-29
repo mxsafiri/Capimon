@@ -9,6 +9,7 @@ import { useDse } from "@/lib/useDse";
 import { useMarkets, type Candle, type Market } from "@/lib/useMarkets";
 import { compactUsd } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { useStage } from "@/lib/useStage";
 import { AssetLogo } from "./AssetLogo";
 import { DseLogo } from "./DseLogo";
 import { Counter } from "./Counter";
@@ -30,19 +31,6 @@ import { Reveal, RevealWords } from "./Reveal";
 
 const EASE = [0.16, 1, 0.3, 1] as const;
 
-function useStage() {
-  const [s, setS] = useState({ h: 900, chrome: 0 });
-  useEffect(() => {
-    const el = document.getElementById("site-chrome");
-    const measure = () => setS({ h: window.innerHeight, chrome: el?.offsetHeight ?? 0 });
-    measure();
-    const ro = el ? new ResizeObserver(measure) : null;
-    if (el && ro) ro.observe(el);
-    window.addEventListener("resize", measure);
-    return () => { ro?.disconnect(); window.removeEventListener("resize", measure); };
-  }, []);
-  return s;
-}
 
 function useHistory(symbol: string) {
   const [hist, setHist] = useState<Candle[]>([]);
