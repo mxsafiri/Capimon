@@ -34,23 +34,26 @@ const SITE =
   (process.env.VERCEL_PROJECT_PRODUCTION_URL
     ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
     : "https://capx.vercel.app");
+/* The ambition first, then what anyone can do today, so the snippet never
+   promises a market that is not live. */
 const DESCRIPTION =
-  "Buy Tanzanian shares like CRDB and NMB, and US shares like Apple and NVIDIA, " +
-  "all in shillings from mobile money or your bank. Settled the same day, from TSh 2,000.";
+  "Tokenized rails for Africa's capital markets. Live today: Dar es Salaam Stock Exchange shares " +
+  "like CRDB, and US shares like Apple and NVIDIA, in shillings from mobile money or your bank.";
+const TITLE = "CAPX · Tokenized rails for Africa's capital markets";
 
 export const metadata: Metadata = {
   // Resolves relative OG and icon URLs so crawlers get absolute links.
   metadataBase: new URL(SITE),
   title: {
-    default: "CAPX · Capital in Motion",
+    default: TITLE,
     template: "%s · CAPX",
   },
   description: DESCRIPTION,
   applicationName: "CAPX",
-  keywords: ["Tanzania stocks", "DSE", "Dar es Salaam Stock Exchange", "CRDB", "NMB",
+  keywords: ["Africa capital markets", "tokenized stocks Africa", "tokenized assets", "Tanzania stocks", "DSE", "Dar es Salaam Stock Exchange", "CRDB", "NMB",
     "US stocks", "buy shares in shillings", "mobile money investing", "M-Pesa", "CAPX"],
   openGraph: {
-    title: "CAPX · Tanzanian & US shares, in shillings",
+    title: TITLE,
     description: DESCRIPTION,
     siteName: "CAPX",
     url: SITE,
@@ -59,7 +62,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "CAPX · Tanzanian & US shares, in shillings",
+    title: TITLE,
     description: DESCRIPTION,
   },
   robots: { index: true, follow: true },
