@@ -104,6 +104,35 @@ html { scroll-behavior: smooth; }
  */
 html, body { overscroll-behavior-y: none; }
 
+/*
+ * Local themes for the navigation.
+ *
+ * Everything in the bar reads its colours from the page tokens, so redefining
+ * them on a container re-colours the buttons, toggles and menus inside it
+ * without touching those components. Ink is the floating black bar and its
+ * menus; glass is the bar laid over the opening film, white on the picture.
+ */
+.scope-ink {
+  --bg: #000000;
+  --fg: #f2f2ef;
+  --surface: #1b1c1b;
+  --border: rgba(255, 255, 255, 0.13);
+  --muted: #a4a69f;
+  --nav: #000000;
+  color: var(--fg);
+  color-scheme: dark;
+}
+.scope-glass {
+  --bg: #0c0d0c;
+  --fg: #ffffff;
+  --surface: rgba(255, 255, 255, 0.16);
+  --border: rgba(255, 255, 255, 0.3);
+  --muted: rgba(255, 255, 255, 0.78);
+  --nav: transparent;
+  color: var(--fg);
+  color-scheme: dark;
+}
+
 /* App-like on phones: fill the dynamic viewport, respect the notch and home
    indicator, and never rubber-band horizontally. */
 @supports (height: 100dvh) {

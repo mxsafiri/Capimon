@@ -5,8 +5,7 @@ import { Providers } from "@/components/Providers";
 import { Nav } from "@/components/Nav";
 import { MarqueeKeeper } from "@/components/MarqueeKeeper";
 import { Footer } from "@/components/Footer";
-import { TickerTape } from "@/components/TickerTape";
-import { DseTape } from "@/components/DseTape";
+import { SiteMain } from "@/components/SiteMain";
 import { SiteOnly } from "@/components/SiteOnly";
 import { MobileTabs } from "@/components/MobileTabs";
 import { TradeFeed } from "@/components/TradeFeed";
@@ -42,23 +41,26 @@ const SITE =
   (process.env.VERCEL_PROJECT_PRODUCTION_URL
     ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
     : "https://capx.vercel.app");
+/* The ambition first, then what anyone can do today, so the snippet never
+   promises a market that is not live. */
 const DESCRIPTION =
-  "Buy Tanzanian shares like CRDB and NMB, and US shares like Apple and NVIDIA, " +
-  "all in shillings from mobile money or your bank. Settled the same day, from TSh 2,000.";
+  "Tokenized rails for Africa's capital markets. Live today: Dar es Salaam Stock Exchange shares " +
+  "like CRDB, and US shares like Apple and NVIDIA, in shillings from mobile money or your bank.";
+const TITLE = "CAPX · Tokenized rails for Africa's capital markets";
 
 export const metadata: Metadata = {
   // Resolves relative OG and icon URLs so crawlers get absolute links.
   metadataBase: new URL(SITE),
   title: {
-    default: "CAPX · Capital in Motion",
+    default: TITLE,
     template: "%s · CAPX",
   },
   description: DESCRIPTION,
   applicationName: "CAPX",
-  keywords: ["Tanzania stocks", "DSE", "Dar es Salaam Stock Exchange", "CRDB", "NMB",
+  keywords: ["Africa capital markets", "tokenized stocks Africa", "tokenized assets", "Tanzania stocks", "DSE", "Dar es Salaam Stock Exchange", "CRDB", "NMB",
     "US stocks", "buy shares in shillings", "mobile money investing", "M-Pesa", "CAPX"],
   openGraph: {
-    title: "CAPX · Tanzanian & US shares, in shillings",
+    title: TITLE,
     description: DESCRIPTION,
     siteName: "CAPX",
     url: SITE,
@@ -67,7 +69,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "CAPX · Tanzanian & US shares, in shillings",
+    title: TITLE,
     description: DESCRIPTION,
   },
   robots: { index: true, follow: true },
@@ -115,14 +117,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body>
         <Providers>
-          <div className="safe-t sticky top-0 z-50 bg-[var(--bg)]">
-            {/* The full DSE board, from tablets up. On a phone two tapes ate the
-                top of the screen; the main ticker already leads with the
-                listings CAPX trades. */}
-            <SiteOnly>
-              <div className="hidden sm:block"><DseTape /></div>
-              <TickerTape />
-            </SiteOnly>
+          {/* Fixed and overlaid: the strip, then the bar (see Nav). */}
+          <div id="site-chrome" className="safe-t fixed inset-x-0 top-0 z-50">
             <Nav />
           </div>
           {/*
@@ -135,24 +131,18 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             */}
           <div className="page-clip">
             {/*
-              * The live strip, once, above everything.
-              *
-              * It was mounted per page, which meant it appeared on four of
-              * them and was cut off on the markets list where it sat inside a
-              * container that had already spent its width. One instance here
-              * puts it on every page at a width it controls, and there is
-              * only ever one of it to reason about.
-              *
-              * Outside the sticky header on purpose: a third row pinned to
-              * the top of a phone is a third row of chrome, and this is
-              * weather rather than navigation.
+              * The live trade feed, once, under the header on every page but
+              * home (see SiteMain), and never on a desk (see SiteOnly).
               */}
-            <SiteOnly>
-              <div className="safe-x mx-auto w-full max-w-[1400px] px-4 pt-2.5 sm:px-8">
-                <TradeFeed />
-              </div>
-            </SiteOnly>
-            <main className="safe-x">{children}</main>
+            <SiteMain feed={
+              <SiteOnly>
+                <div className="mx-auto w-full max-w-[1400px] px-4 pt-2.5 sm:px-8">
+                  <TradeFeed />
+                </div>
+              </SiteOnly>
+            }>
+              {children}
+            </SiteMain>
             <Footer />
           </div>
           <MobileTabs />

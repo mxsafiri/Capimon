@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 export const runtime = "nodejs";
-export const alt = "CAPX · Tanzanian and US shares, in shillings";
+export const alt = "CAPX · Tokenized rails for Africa's capital markets";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
@@ -92,8 +92,8 @@ export default async function OpengraphImage() {
 
         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", marginTop: 26,
           fontSize: 56, fontWeight: 700, letterSpacing: -2.5, lineHeight: 1.04, color: "#0a0a0b" }}>
-          <span>Tanzanian &amp; US shares,</span>
-          <span style={{ color: "#6b6b6b", fontStyle: "italic", fontWeight: 500 }}>in shillings.</span>
+          <span>Rails for Africa&rsquo;s</span>
+          <span style={{ color: "#6b6b6b", fontStyle: "italic", fontWeight: 500 }}>capital markets.</span>
         </div>
 
         <div style={{ display: "flex", alignItems: "flex-start", gap: 30, marginTop: 34 }}>

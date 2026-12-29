@@ -18,7 +18,7 @@ export default function manifest(): MetadataRoute.Manifest {
     id: "/",
     name: "CAPX · Capital in Motion",
     short_name: "CAPX",
-    description: "Tanzanian and US shares, in shillings.",
+    description: "Tokenized rails for Africa's capital markets. Live on the DSE and US markets.",
     /*
      * The installed app opens on the portfolio.
      *
