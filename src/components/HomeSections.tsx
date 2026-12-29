@@ -463,54 +463,6 @@ export function BeliefSection() {
 
 /* ------------------------------------------------------------------ */
 
-const PILLARS = [
-  { t: "Native precompiles", b: "B20 tokens are not redeployed contracts. They are native to Base, audited by Base and Spearbit, with Cantina and HackerOne bounty coverage." },
-  { t: "Verifiable marks", b: "Chainlink total-return feeds publish price × multiplier onchain. CAPX reads updatedAt and flags anything stale rather than showing a confident lie." },
-  { t: "Policy-aware transfers", b: "Onchain policy registries gate transfers against sanctions lists. Holding and secondary transfer are permissionless; mint and redeem run under issuer KYC." },
-  { t: "Corporate actions, onchain", b: "Splits and dividends move the WAD multiplier instead of rewriting balances. CAPX applies the current multiplier everywhere a share count is shown." },
-  { t: "Custody is a choice", b: "Connect your own wallet and CAPX never holds your assets or your keys. Positions are read from the chain and you sign every transaction. Accounts funded with shillings are custodial: CAPX holds those assets for you and records what you are owed." },
-];
-
-export function PillarsSection() {
-  const { t } = useT();
-  return (
-    <section className="mx-auto max-w-[1400px] px-5 py-14 sm:px-8 sm:py-24 lg:py-32">
-      <div className="grid gap-8 sm:gap-12 lg:grid-cols-[0.9fr_1.1fr]">
-        <Reveal>
-          <div className="lg:sticky lg:top-32">
-            <div className="eyebrow">{t("Institutional grade")}</div>
-            <h2 className="display mt-4 text-[clamp(1.65rem,4.6vw,3.6rem)]">
-              Serious plumbing,{" "}
-              <span className="contra text-[var(--muted)]">visible to everyone.</span>
-            </h2>
-            <p className="mt-6 max-w-sm text-[15px] leading-relaxed text-[var(--muted)]">
-              {t("Every claim on this page resolves to an onchain address you can check yourself.")}
-            </p>
-          </div>
-        </Reveal>
-
-        <div>
-          {PILLARS.map((p, i) => (
-            <Reveal key={p.t} delay={i * 0.06}>
-              <div className="group border-b hairline py-5 sm:py-7 first:border-t">
-                <div className="flex items-baseline gap-5">
-                  <span className="tnum text-xs text-[var(--muted)]">0{i + 1}</span>
-                  <div>
-                    <h3 className="font-[family-name:var(--font-display)] text-xl font-medium tracking-[-0.03em] transition-colors group-hover:text-[var(--color-accent)]">
-                      {t(p.t)}
-                    </h3>
-                    <p className="mt-2 text-[15px] leading-relaxed text-[var(--muted)]">{t(p.b)}</p>
-                  </div>
-                </div>
-              </div>
-            </Reveal>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
 /* ------------------------------------------------------------------ */
 
 export function ClosingCTA() {

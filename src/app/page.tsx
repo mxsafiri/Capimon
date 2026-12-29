@@ -1,8 +1,9 @@
 import { Hero } from "@/components/Hero";
 import { WelcomeScene } from "@/components/WelcomeScene";
 import { ProductsReveal } from "@/components/ProductsReveal";
+import { TrustSection } from "@/components/TrustSection";
 import {
-  StackStrip, DseSection, ProductsSection, LiveBoard, StatsBand, BeliefSection, PillarsSection, ClosingCTA,
+  StackStrip, DseSection, ProductsSection, LiveBoard, StatsBand, BeliefSection, ClosingCTA,
 } from "@/components/HomeSections";
 
 export default function Home() {
@@ -35,7 +36,7 @@ export default function Home() {
         <LiveBoard />
         <StatsBand />
         <BeliefSection />
-        <PillarsSection />
+        <TrustSection />
       </div>
 
       <ClosingCTA />
