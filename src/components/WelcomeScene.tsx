@@ -101,7 +101,8 @@ export function WelcomeScene() {
 
         {/* The welcome line, parting around the card. */}
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-5">
-          <motion.p
+          {/* The page's one h1, now the second headline is gone. */}
+          <motion.h1
             className={`display flex items-center justify-center text-center leading-[0.95] ${
               narrow ? "flex-col text-[clamp(1.9rem,9vw,2.6rem)]" : "flex-row whitespace-nowrap text-[clamp(1.8rem,3.1vw,3.4rem)]"
             }`}
@@ -112,7 +113,7 @@ export function WelcomeScene() {
             <span>
               Capital <span className="contra">in Motion</span>
             </span>
-          </motion.p>
+          </motion.h1>
         </div>
 
         {/* Then the claim, under the card. */}

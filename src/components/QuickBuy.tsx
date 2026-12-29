@@ -14,6 +14,7 @@ import { usd } from "@/lib/format";
 import { useDse } from "@/lib/useDse";
 import { DseLogo } from "./DseLogo";
 import { useT } from "@/lib/i18n";
+import { Odometer } from "./Odometer";
 
 const PRESETS = [50, 100, 500, 1000];
 const PRESETS_TZS = [25_000, 100_000, 250_000, 500_000];
@@ -29,7 +30,10 @@ const tzsFmt = new Intl.NumberFormat("en-TZ", { maximumFractionDigits: 0 });
  * the one thing a visitor came to do sat below the fold — the empty half was
  * exactly the right size for it.
  */
-export function QuickBuy() {
+/** What the ticket currently says, for a caption elsewhere to repeat. */
+export type Quote = { pay: string; units: string; symbol: string; logo: string | null; ticker: string; color?: string; dse: boolean };
+
+export function QuickBuy({ onQuote, className = "" }: { onQuote?: (q: Quote) => void; className?: string } = {}) {
   const { t } = useT();
   const { data, ticks } = useMarkets();
   const { venues } = useVenues();
@@ -127,6 +131,15 @@ export function QuickBuy() {
     if (n > 0) setAmount(n);
   };
 
+  const unitsLabel = units.toLocaleString("en-US", { maximumFractionDigits: isCrdb ? 4 : 6, minimumFractionDigits: isCrdb ? 0 : 6 });
+  const payLabel = inTzs ? `TSh ${tzsFmt.format(amount)}` : usd(amount);
+  const symbolLabel = dsePick ? dsePick : selected?.ticker ?? "";
+  const logo = isCrdb ? dse?.logo ?? (dsePick === "CRDB" ? "/crdb.jpg" : null) : selected?.logo ?? null;
+  useEffect(() => {
+    if (!onQuote || !symbolLabel) return;
+    onQuote({ pay: payLabel, units: unitsLabel, symbol: symbolLabel, logo, ticker: symbolLabel, color: selected?.color, dse: isCrdb });
+  }, [onQuote, payLabel, unitsLabel, symbolLabel, logo, selected?.color, isCrdb]);
+
   const go = () => {
     if (dsePick) { router.push(`/markets/${dsePick.toLowerCase()}?side=buy&amount=${Math.round(amount)}`); return; }
     if (!selected) return;
@@ -134,7 +147,7 @@ export function QuickBuy() {
   };
 
   return (
-            <div className="rounded-3xl border hairline bg-[var(--bg)]/70 p-3.5 shadow-sm backdrop-blur-sm sm:p-5">
+            <div className={`rounded-3xl border hairline bg-[var(--bg)]/70 p-3.5 shadow-sm backdrop-blur-sm sm:p-5 ${className}`}>
               {/* 1 — size */}
               <div className="flex items-center justify-between gap-2">
                 <div className="eyebrow flex items-center gap-1.5">
@@ -213,7 +226,7 @@ export function QuickBuy() {
                 <div className="eyebrow">{t("You receive")} · {t("oracle-implied")}</div>
                 <AnimatePresence mode="popLayout">
                   <motion.div
-                    key={`${dsePick ?? selected?.ticker}-${units.toFixed(6)}`}
+                    key={dsePick ?? selected?.ticker}
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, y: -8 }}
@@ -225,7 +238,7 @@ export function QuickBuy() {
                     {isCrdb
                       ? <DseLogo logo={dse?.logo ?? (dsePick === "CRDB" ? "/crdb.jpg" : null)} symbol={dsePick ?? ""} size={28} />
                       : selected && <AssetLogo logo={selected.logo} ticker={selected.ticker} color={selected.color} size={28} />}
-                    {units.toLocaleString("en-US", { maximumFractionDigits: isCrdb ? 4 : 6, minimumFractionDigits: isCrdb ? 0 : 6 })}
+                    <Odometer value={unitsLabel} stagger={0.03} duration={0.9} live />
                     <span className="text-sm text-[var(--muted)]">{dsePick ? `${dsePick}t` : selected?.symbol ?? "—"}</span>
                   </motion.div>
                 </AnimatePresence>

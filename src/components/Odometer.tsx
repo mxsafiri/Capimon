@@ -11,8 +11,10 @@ import { useEffect, useRef, useState } from "react";
  * Anything that is not a digit — currency signs, separators, units — stands
  * still. A live update turns only the wheels whose digit changed.
  */
-export function Odometer({ value, className = "", stagger = 0.11, live = false }: {
+export function Odometer({ value, className = "", stagger = 0.11, live = false, duration = 2.1 }: {
   value: string; className?: string; stagger?: number;
+  /** Seconds each wheel takes to turn. */
+  duration?: number;
   /** Turn at once, without waiting to be scrolled to — for figures in fixed chrome. */
   live?: boolean;
 }) {
@@ -41,13 +43,13 @@ export function Odometer({ value, className = "", stagger = 0.11, live = false }
       {chars.map((c, i) => {
         if (!/\d/.test(c)) return <span key={`s${i}`} aria-hidden className="inline-block h-[1em] whitespace-pre leading-none">{c}</span>;
         const order = d++;
-        return <Wheel key={`d${chars.length - i}`} digit={on || reduced ? +c : 0} delay={reduced ? 0 : order * stagger} instant={reduced} />;
+        return <Wheel key={`d${chars.length - i}`} digit={on || reduced ? +c : 0} delay={reduced ? 0 : order * stagger} instant={reduced} duration={duration} />;
       })}
     </span>
   );
 }
 
-function Wheel({ digit, delay, instant }: { digit: number; delay: number; instant: boolean }) {
+function Wheel({ digit, delay, instant, duration }: { digit: number; delay: number; instant: boolean; duration: number }) {
   return (
     <span aria-hidden className="relative inline-block h-[1em] overflow-hidden leading-none tabular-nums">
       {/* Sizes the wheel to one digit. */}
@@ -56,7 +58,7 @@ function Wheel({ digit, delay, instant }: { digit: number; delay: number; instan
         className="absolute inset-x-0 top-0 flex flex-col"
         initial={false}
         animate={{ y: `${-digit}em` }}
-        transition={instant ? { duration: 0 } : { delay, duration: 2.1, ease: [0.33, 1, 0.68, 1] }}
+        transition={instant ? { duration: 0 } : { delay, duration, ease: [0.33, 1, 0.68, 1] }}
       >
         {Array.from({ length: 10 }, (_, n) => (
           <span key={n} className="block h-[1em] leading-none">{n}</span>
