@@ -1,5 +1,6 @@
 import { Hero } from "@/components/Hero";
 import { WelcomeScene } from "@/components/WelcomeScene";
+import { ProductsReveal } from "@/components/ProductsReveal";
 import {
   StackStrip, DseSection, ProductsSection, LiveBoard, StatsBand, BeliefSection, PillarsSection, ClosingCTA,
 } from "@/components/HomeSections";
@@ -21,8 +22,14 @@ export default function Home() {
       <WelcomeScene />
       <Hero />
       <StackStrip />
-      <DseSection />
-      <ProductsSection />
+      {/* Phones keep the plain sections; wider screens get the pinned reveal. */}
+      <div className="md:hidden">
+        <DseSection />
+        <ProductsSection />
+      </div>
+      <div className="hidden md:block">
+        <ProductsReveal />
+      </div>
 
       <div className="hidden md:block">
         <LiveBoard />
