@@ -421,48 +421,6 @@ export function StatsBand() {
 
 /* ------------------------------------------------------------------ */
 
-const BELIEFS = [
-  {
-    title: "Open access",
-    body: "A brokerage account should not be a passport check. Anyone with a wallet and an internet connection can hold an asset that settles on a public chain.",
-  },
-  {
-    title: "Honest infrastructure",
-    body: "Prices come from an oracle you can verify, supply comes from a contract you can read, and balances live in a wallet you control. Nothing here is a screenshot of a database.",
-  },
-  {
-    title: "Composability",
-    body: "A tokenized share is not an end state. It is collateral, it is a leg in a strategy, it is programmable. The same primitives DeFi already runs on.",
-  },
-];
-
-export function BeliefSection() {
-  const { t } = useT();
-  return (
-    <section className="border-y hairline">
-      <div className="mx-auto max-w-[1400px] px-5 py-14 sm:px-8 sm:py-24 lg:py-32">
-        <Reveal>
-          <div className="eyebrow">{t("A message from CAPX")}</div>
-          <h2 className="display mt-4 text-[clamp(1.65rem,5vw,4rem)]">We believe in</h2>
-        </Reveal>
-        <div className="mt-8 sm:mt-14 grid gap-px overflow-hidden rounded-3xl bg-[var(--border)] md:grid-cols-3">
-          {BELIEFS.map((b, i) => (
-            <Reveal key={b.title} delay={i * 0.1}>
-              <div className="h-full bg-[var(--bg)] p-8">
-                <div className="tnum text-xs text-[var(--muted)]">0{i + 1}</div>
-                <h3 className="mt-6 font-[family-name:var(--font-display)] text-2xl font-medium tracking-[-0.04em]">{t(b.title)}</h3>
-                <p className="mt-3 text-[17px] leading-relaxed text-[var(--muted)]">{t(b.body)}</p>
-              </div>
-            </Reveal>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-
 /* ------------------------------------------------------------------ */
 
 export function ClosingCTA() {

@@ -2,8 +2,9 @@ import { Hero } from "@/components/Hero";
 import { WelcomeScene } from "@/components/WelcomeScene";
 import { ProductsReveal } from "@/components/ProductsReveal";
 import { TrustSection } from "@/components/TrustSection";
+import { BeliefGlobe } from "@/components/BeliefGlobe";
 import {
-  StackStrip, DseSection, ProductsSection, LiveBoard, StatsBand, BeliefSection, ClosingCTA,
+  StackStrip, DseSection, ProductsSection, LiveBoard, StatsBand, ClosingCTA,
 } from "@/components/HomeSections";
 
 export default function Home() {
@@ -35,7 +36,7 @@ export default function Home() {
       <div className="hidden md:block">
         <LiveBoard />
         <StatsBand />
-        <BeliefSection />
+        <BeliefGlobe />
         <TrustSection />
       </div>
 
