@@ -4,6 +4,7 @@ import { AnimatePresence, motion, useInView, useReducedMotion, useScroll, useTra
 import { useEffect, useRef, useState } from "react";
 import { useT } from "@/lib/i18n";
 import { RevealWords } from "./Reveal";
+import { SwipeDeck } from "./SwipeDeck";
 
 /**
  * Why CAPX can be checked, on one dark screen.
@@ -55,7 +56,7 @@ export function TrustSection() {
         <div className="absolute inset-0 bg-gradient-to-r from-black/70 via-transparent to-transparent" />
       </motion.div>
 
-      <div className="mx-auto flex min-h-[100svh] max-w-[1400px] flex-col justify-between gap-16 px-5 py-24 sm:px-8 lg:py-28">
+      <div className="mx-auto flex max-w-[1400px] flex-col justify-between gap-10 px-5 py-16 md:min-h-[100svh] md:gap-16 md:py-24 sm:px-8 lg:py-28">
         <div className="max-w-2xl">
           <div className="text-[13px] text-[var(--muted)]">{t("Institutional grade")}</div>
           <h2 className="display mt-4 text-[clamp(2rem,5vw,4.4rem)] text-white">
@@ -68,7 +69,7 @@ export function TrustSection() {
           </p>
         </div>
 
-        <div>
+        <div className="hidden md:block">
           <div
             className="flex h-[320px] gap-3"
             onMouseLeave={() => setHeld(false)}
@@ -145,6 +146,25 @@ export function TrustSection() {
             ))}
             <span className="tnum ml-2 text-[12px] text-white/50">0{active + 1} / 0{PILLARS.length}</span>
           </div>
+        </div>
+
+        {/* Phones: the same pillars, swiped across rather than squeezed into one row. */}
+        <div className="md:hidden">
+          <SwipeDeck count={PILLARS.length} tone="ink" label={t("Institutional grade")} render={(i, on) => {
+            const p = PILLARS[i];
+            return (
+              <div className={`flex h-full min-h-[340px] flex-col rounded-2xl p-5 transition-colors duration-500 ${
+                on ? "bg-white text-black" : "bg-white/[0.08] text-white ring-1 ring-white/10 backdrop-blur-md"}`}>
+                <span className={`grid h-8 w-8 place-items-center rounded-full border text-[11px] tnum ${on ? "border-black/15" : "border-white/20"}`}>0{i + 1}</span>
+                <span className="mt-auto block font-[family-name:var(--font-display)] text-[21px] font-medium leading-tight tracking-[-0.02em]">{t(p.t)}</span>
+                <span className={`mt-3 block text-[13.5px] leading-relaxed ${on ? "text-black/65" : "text-white/65"}`}>{t(p.b)}</span>
+                <span className={`mt-4 flex items-center justify-between border-t pt-3 text-[12px] ${on ? "border-black/10" : "border-white/15"}`}>
+                  <span className="font-semibold">{p.proof}</span>
+                  <span className={on ? "text-black/45" : "text-white/45"}>{t("Verifiable onchain")}</span>
+                </span>
+              </div>
+            );
+          }} />
         </div>
       </div>
     </section>

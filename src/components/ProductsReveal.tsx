@@ -32,7 +32,7 @@ import { Reveal, RevealWords } from "./Reveal";
 const EASE = [0.16, 1, 0.3, 1] as const;
 
 
-function useHistory(symbol: string) {
+export function useHistory(symbol: string) {
   const [hist, setHist] = useState<Candle[]>([]);
   useEffect(() => {
     let alive = true;
@@ -199,7 +199,7 @@ function Card({ children, className = "" }: { children: React.ReactNode; classNa
 }
 
 /** A price history drawn as a trail of points, laid down left to right. */
-function DotTrail({ data, color, count = 40 }: { data: number[]; color: string; count?: number }) {
+export function DotTrail({ data, color, count = 40 }: { data: number[]; color: string; count?: number }) {
   const pts = useMemo(() => {
     if (data.length < 2) return [];
     const n = Math.min(count, data.length);
@@ -250,7 +250,7 @@ function GrowBars({ values, color, floor = 0 }: { values: number[]; color: strin
   );
 }
 
-function Pop({ i, children }: { i: number; children: React.ReactNode }) {
+export function Pop({ i, children }: { i: number; children: React.ReactNode }) {
   return (
     <motion.div
       initial={{ opacity: 0, scale: 0.4, y: 8 }}

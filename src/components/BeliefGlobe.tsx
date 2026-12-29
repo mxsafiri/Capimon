@@ -44,7 +44,9 @@ export function BeliefGlobe() {
   const { t } = useT();
   const ref = useRef<HTMLElement>(null);
   const reduced = useReducedMotion() ?? false;
-  const { h, chrome } = useStage();
+  const { w, h, chrome } = useStage();
+  // A phone stacks the headline over the globe and takes less scroll per belief.
+  const narrow = w > 0 && w < 1024;
   const stageH = Math.max(h - chrome, 560);
   const { scrollYProgress } = useScroll({ target: ref, offset: ["start start", "end end"] });
   const [active, setActive] = useState(0);
@@ -62,35 +64,35 @@ export function BeliefGlobe() {
   };
 
   const b = BELIEFS[active];
-  const globe = Math.min(stageH * 0.62, 560);
+  const globe = narrow ? Math.min(w - 40, stageH * 0.44, 520) : Math.min(stageH * 0.62, 560);
 
   return (
-    <section ref={ref} aria-label={t("We believe in")} className="relative border-y hairline" style={{ height: stageH + h * 0.9 * BELIEFS.length }}>
+    <section ref={ref} aria-label={t("We believe in")} className="relative border-y hairline" style={{ height: stageH + h * (w < 768 ? 0.6 : 0.9) * BELIEFS.length }}>
       <div className="sticky overflow-hidden" style={{ top: chrome, height: stageH }}>
         <div className="mx-auto flex h-full max-w-[1400px] flex-col justify-center px-5 sm:px-8">
           <div className="eyebrow">{t("A message from CAPX")}</div>
 
-          <div className="mt-6 grid items-center gap-6 lg:grid-cols-[1fr_auto_1fr]">
+          <div className="mt-4 grid items-center gap-y-1 lg:mt-6 lg:grid-cols-[1fr_auto_1fr] lg:gap-6">
             <h2 className="display text-[clamp(1.8rem,3.6vw,3.6rem)]">{t("We believe in")}</h2>
 
-            <div style={{ width: globe }} className="mx-auto">
+            <div style={{ width: globe }} className="order-3 mx-auto mt-5 lg:order-none lg:mt-0">
               <DotGlobe progress={scrollYProgress} />
               {/* What the globe is showing, so a route is never read as a live market. */}
-              <div className="relative mt-3 h-5 overflow-hidden text-center text-[12px] text-[var(--muted)]">
+              <div className="relative mt-3 min-h-[2.6em] text-center text-[12px] leading-snug text-[var(--muted)] lg:min-h-0">
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.div key={active}
                     initial={reduced ? false : { opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0, transition: { duration: 0.4, ease: EASE } }}
                     exit={reduced ? undefined : { opacity: 0, y: -6, transition: { duration: 0.2 } }}
-                    className="inline-flex items-center gap-1.5">
-                    <span className={`h-1.5 w-1.5 rounded-full ${active < 2 ? "bg-[var(--color-up)]" : "ring-1 ring-[var(--muted)]"}`} />
+                    className="mx-auto max-w-[30em]">
+                    <span className={`mr-1.5 inline-block h-1.5 w-1.5 translate-y-[-1px] rounded-full align-middle ${active < 2 ? "bg-[var(--color-up)]" : "ring-1 ring-[var(--muted)]"}`} />
                     {t(CAPTIONS[active])}
                   </motion.div>
                 </AnimatePresence>
               </div>
             </div>
 
-            <div className="relative h-[1.1em] overflow-hidden text-[clamp(1.8rem,3.6vw,3.6rem)] lg:text-right">
+            <div className="relative order-2 h-[1.1em] overflow-hidden text-[clamp(1.8rem,3.6vw,3.6rem)] lg:order-none lg:text-right">
               <AnimatePresence mode="popLayout" initial={false}>
                 <motion.div
                   key={active}
@@ -105,8 +107,8 @@ export function BeliefGlobe() {
             </div>
           </div>
 
-          <div className="mt-8 flex items-end justify-between gap-10">
-            <div className="relative min-h-[5.5em] max-w-md text-[16px] leading-relaxed text-[var(--muted)]">
+          <div className="mt-4 flex items-end justify-between gap-6 lg:mt-8 lg:gap-10">
+            <div className="relative min-h-[5.5em] max-w-md text-[14px] leading-relaxed text-[var(--muted)] lg:text-[16px]">
               <AnimatePresence mode="wait" initial={false}>
                 <motion.p
                   key={active}
