@@ -62,15 +62,15 @@ export function ProductsReveal() {
   const products = [
     {
       key: "dse",
-      eyebrow: t("Dar es Salaam Stock Exchange"),
+      eyebrow: t("First market · Dar es Salaam Stock Exchange"),
       title: t("Tanzanian shares"),
-      body: t("Listed Tanzanian companies, bought in shillings and settled the same day. One token is one share, held in custody."),
+      body: t("The first African exchange on CAPX. Listed Tanzanian companies, bought in shillings and settled the same day. One token is one share, held in custody."),
       cta: t("Buy CRDB in shillings"),
       href: "/markets/crdb",
     },
     {
       key: "us",
-      eyebrow: t("And beyond the DSE"),
+      eyebrow: t("Global reach"),
       title: t("US shares"),
       body: t("The world’s largest companies as tokens on Base, priced live by Chainlink and bought from the same account."),
       cta: t("Browse US equities"),

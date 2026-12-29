@@ -121,7 +121,7 @@ export function WelcomeScene() {
           className="absolute inset-x-0 mx-auto max-w-[34rem] px-6 text-center text-[15px] leading-snug text-[var(--muted)] sm:text-lg"
           style={{ top: insetY + cardH + (narrow ? 70 : 28), opacity: after, y: lineY }}
         >
-          {t("At CAPX, Dar es Salaam’s listed companies and the world’s largest trade on one open market — priced live, bought in shillings.")}
+          {t("CAPX is building the rails for Africa’s capital markets. It starts in Dar es Salaam, with the world’s largest companies on the same open market, priced live and settled onchain.")}
         </motion.p>
 
         <motion.div

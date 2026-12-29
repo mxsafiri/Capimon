@@ -386,7 +386,7 @@ export function StatsBand() {
               <h2 className="display max-w-xl text-[clamp(1.65rem,3.6vw,3.4rem)]">
                 <RevealWords text={t("CAPX is building the rails")} />{" "}
                 <span className="contra text-[var(--muted)]">
-                  <RevealWords text={t("for the next market.")} delay={0.12} />
+                  <RevealWords text={t("for Africa’s capital markets.")} delay={0.12} />
                 </span>
               </h2>
             </Reveal>

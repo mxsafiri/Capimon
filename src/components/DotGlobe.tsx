@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef } from "react";
 import type { MotionValue } from "motion/react";
 import { landPoints } from "@/lib/landDots";
 import { BRAND } from "./Logo";
+import { RAILS } from "@/lib/rails";
 
 /**
  * The world as dots, turning under the reader's scroll.
@@ -11,8 +12,9 @@ import { BRAND } from "./Logo";
  * Land is drawn as a field of points on an orthographic sphere, brighter
  * toward the viewer and fading at the edge. Dar es Salaam is marked and its
  * region carries the brand colour. As `progress` runs from 0 to 1 the globe
- * turns west from Tanzania, a route draws itself from Dar es Salaam to New
- * York, and then routes fan out to the other markets of the world.
+ * turns west from Tanzania and a route draws itself from Dar es Salaam to New
+ * York; then it turns back, the continent lights up, and routes fan out to
+ * Africa's other exchanges: where the rails are built to reach.
  *
  * Canvas, one draw per frame, and only while on screen.
  */
@@ -20,13 +22,17 @@ import { BRAND } from "./Logo";
 type LatLon = [number, number];
 const DAR: LatLon = [-6.79, 39.21];
 const NEW_YORK: LatLon = [40.71, -74.0];
-const FAN: LatLon[] = [
-  [51.51, -0.13], // London
-  [25.2, 55.27], // Dubai
-  [6.52, 3.38], // Lagos
-  [-26.2, 28.05], // Johannesburg
-  [30.04, 31.24], // Cairo
-];
+/** Africa's other exchanges: where the rails go next, not live markets. */
+const FAN: LatLon[] = RAILS.filter((m) => !m.live && m.code !== "US").map((m) => m.at);
+
+/** Roughly the African continent and Madagascar, Arabia and Sinai left out. */
+function inAfrica([lat, lon]: LatLon) {
+  if (lat < -36 || lat > 37.5 || lon < -18 || lon > 52) return false;
+  if (lat > 12 && lon > 33.5) return false; // Arabia, the Levant
+  if (lat > 29 && lon > 32.5) return false; // Sinai
+  if (lat > 35.5 && lon < -6) return false; // Iberia's tip
+  return true;
+}
 
 const RAD = Math.PI / 180;
 const clamp01 = (v: number) => Math.min(Math.max(v, 0), 1);
@@ -61,7 +67,7 @@ function arcPoint(a: [number, number, number], b: [number, number, number], t: n
 
 export function DotGlobe({ progress, className = "" }: { progress: MotionValue<number>; className?: string }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const dots = useMemo(() => landPoints().map((ll) => ({ v: toVec(ll), near: Math.hypot(ll[0] - DAR[0], (ll[1] - DAR[1]) * Math.cos(DAR[0] * RAD)) < 9 })), []);
+  const dots = useMemo(() => landPoints().map((ll) => ({ v: toVec(ll), near: Math.hypot(ll[0] - DAR[0], (ll[1] - DAR[1]) * Math.cos(DAR[0] * RAD)) < 9, africa: inAfrica(ll) })), []);
 
   useEffect(() => {
     const el = canvas.current;
@@ -117,8 +123,11 @@ export function DotGlobe({ progress, className = "" }: { progress: MotionValue<n
       const p = progress.get();
       const time = reduced ? 0 : (now - t0) / 1000;
       // Turn west from Tanzania toward the Atlantic as the reader scrolls.
-      const lon0 = 46 - 64 * ease(clamp01(p / 0.75)) + (reduced ? 0 : Math.sin(time * 0.15) * 2);
-      const lat0 = 10 + 8 * ease(clamp01(p));
+      // West toward the Atlantic for New York, then back to face the continent.
+      const west = ease(clamp01(p / 0.45)), back = ease(clamp01((p - 0.62) / 0.3));
+      const lon0 = 46 - 64 * west + 34 * back + (reduced ? 0 : Math.sin(time * 0.15) * 2);
+      const lat0 = 10 + 10 * west - 16 * back;
+      const lit = ease(clamp01((p - 0.66) / 0.2));
       const c = (size * dpr) / 2, R = c * 0.94;
       ctx.clearRect(0, 0, el!.width, el!.height);
 
@@ -132,12 +141,13 @@ export function DotGlobe({ progress, className = "" }: { progress: MotionValue<n
         const r = (0.6 + 1.1 * q.z) * dpr * (size / 520);
         ctx.beginPath(); ctx.arc(c + q.x * R, c - q.y * R, Math.max(r, 0.5 * dpr), 0, Math.PI * 2);
         if (d.near) { ctx.fillStyle = BRAND; ctx.globalAlpha = 0.35 + 0.6 * q.z; }
+        else if (d.africa && lit > 0) { ctx.fillStyle = BRAND; ctx.globalAlpha = (0.07 + 0.38 * q.z * q.z) * (1 - lit) + (0.15 + 0.4 * q.z) * lit; }
         else { ctx.fillStyle = ink; ctx.globalAlpha = 0.07 + 0.38 * q.z * q.z; }
         ctx.fill();
       }
 
-      route(dar, ny, ease(clamp01((p - 0.3) / 0.25)), lat0, lon0, R, c, time * 0.22);
-      fan.forEach((f, i) => route(dar, f, ease(clamp01((p - 0.64 - i * 0.04) / 0.2)), lat0, lon0, R, c, time * 0.22 + i * 0.2));
+      route(dar, ny, ease(clamp01((p - 0.22) / 0.22)), lat0, lon0, R, c, time * 0.22);
+      fan.forEach((f, i) => route(dar, f, ease(clamp01((p - 0.72 - i * 0.03) / 0.16)), lat0, lon0, R, c, time * 0.22 + i * 0.2));
 
       // Dar es Salaam: a point and a ring that keeps widening.
       const m = project(dar, lat0, lon0);

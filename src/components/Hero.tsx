@@ -13,6 +13,7 @@ import { Odometer } from "./Odometer";
 import { AssetLogo } from "./AssetLogo";
 import { DseLogo } from "./DseLogo";
 import { Sparkline } from "./Sparkline";
+import { RAILS } from "@/lib/rails";
 
 /**
  * Try it: the first thing after the welcome is the product itself.
@@ -72,8 +73,31 @@ export function Hero() {
             </motion.h2>
 
             <motion.p {...rise(0.15)} className="mt-7 max-w-md text-[15px] leading-relaxed text-[var(--muted)] sm:text-lg">
-              {t("Tanzanian shares in shillings, settled the same day. US shares from the same account.")}
+              {t("Live today on the Dar es Salaam Stock Exchange and US markets, from one account. Built so every African exchange can follow.")}
             </motion.p>
+
+            {/* Where it runs, and where the rails are built to reach. */}
+            <motion.div {...rise(0.18)} className="mt-6 max-w-xl">
+              <div className="flex flex-wrap gap-1.5">
+                {RAILS.map((m, i) => (
+                  <motion.span key={m.code} title={`${m.name} · ${m.city}`}
+                    initial={reduced ? false : { opacity: 0, scale: 0.9 }}
+                    whileInView={{ opacity: 1, scale: 1 }}
+                    viewport={{ once: true }}
+                    transition={{ duration: 0.5, delay: 0.3 + i * 0.06, ease: EASE }}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] ${
+                      m.live ? "bg-[var(--fg)] font-medium text-[var(--bg)]" : "text-[var(--muted)] ring-1 ring-inset ring-[var(--border)]"}`}>
+                    {m.live && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-up)]" />}
+                    {m.code}
+                    <span className={m.live ? "opacity-60" : "opacity-70"}>{m.city}</span>
+                  </motion.span>
+                ))}
+              </div>
+              <div className="mt-2.5 flex items-center gap-4 text-[11px] text-[var(--muted)]">
+                <span className="inline-flex items-center gap-1.5"><span className="h-1.5 w-1.5 rounded-full bg-[var(--color-up)]" />{t("Live on CAPX")}</span>
+                <span className="inline-flex items-center gap-1.5"><span className="h-1.5 w-1.5 rounded-full ring-1 ring-[var(--muted)]" />{t("Where the rails go next")}</span>
+              </div>
+            </motion.div>
 
             <motion.div {...rise(0.22)} className="mt-7 flex flex-wrap items-center gap-3">
               <Link href="/markets"

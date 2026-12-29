@@ -11,8 +11,9 @@ import { DotGlobe } from "./DotGlobe";
  *
  * The stage is pinned while three beliefs pass. "We believe in" holds on the
  * left, the belief itself takes the right, and between them the globe turns:
- * from Dar es Salaam, to a route across to New York, to routes fanning out
- * to the rest of the world. Each belief is one stretch of scroll; the
+ * from Dar es Salaam, to a route across to New York, to the continent lit up
+ * with routes to Africa's other exchanges. A caption under it says which
+ * markets are live and which are where the rails go next. Each belief is one stretch of scroll; the
  * numbers jump straight to one.
  */
 
@@ -32,6 +33,12 @@ const BELIEFS = [
 ];
 
 const EASE = [0.16, 1, 0.3, 1] as const;
+
+const CAPTIONS = [
+  "Live · Dar es Salaam Stock Exchange",
+  "Live · Dar es Salaam to US markets",
+  "Next · Nairobi, Lagos, Johannesburg, Cairo, Accra, Casablanca",
+];
 
 export function BeliefGlobe() {
   const { t } = useT();
@@ -68,6 +75,19 @@ export function BeliefGlobe() {
 
             <div style={{ width: globe }} className="mx-auto">
               <DotGlobe progress={scrollYProgress} />
+              {/* What the globe is showing, so a route is never read as a live market. */}
+              <div className="relative mt-3 h-5 overflow-hidden text-center text-[12px] text-[var(--muted)]">
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.div key={active}
+                    initial={reduced ? false : { opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0, transition: { duration: 0.4, ease: EASE } }}
+                    exit={reduced ? undefined : { opacity: 0, y: -6, transition: { duration: 0.2 } }}
+                    className="inline-flex items-center gap-1.5">
+                    <span className={`h-1.5 w-1.5 rounded-full ${active < 2 ? "bg-[var(--color-up)]" : "ring-1 ring-[var(--muted)]"}`} />
+                    {t(CAPTIONS[active])}
+                  </motion.div>
+                </AnimatePresence>
+              </div>
             </div>
 
             <div className="relative h-[1.1em] overflow-hidden text-[clamp(1.8rem,3.6vw,3.6rem)] lg:text-right">
